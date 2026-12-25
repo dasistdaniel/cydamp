@@ -2471,6 +2471,8 @@ void handleHostLine(char *l) {
                   ESP.getFreeHeap(), ESP.getMinFreeHeap(), ESP.getMaxAllocHeap(), btSearchPaused ? -btState() : btState(), btTarget, (int)btDevN,
                   (unsigned)btUnderruns, load, fps);
     for (int i = 0; i < btDevN; i++) host.printf("#bt %d %s %d\n", i, btDevs[i].name, btDevs[i].rssi);
+    if (fsUsN) host.printf("#vollbild senden=%u us bild=%u us\n", fsUsPush / fsUsN, fsUsFrame / fsUsN);
+    fsUsPush = fsUsFrame = fsUsN = 0;
     return;
   }
   if (l[0] == 'R' && l[1] == 0) {  // WLANs suchen

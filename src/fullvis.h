@@ -20,6 +20,7 @@ static struct {
 } fsWarp;
 static uint16_t fsPal[256];        // RGB565, Bytes getauscht (pushPixels schickt Speicher-Reihenfolge)
 static uint8_t fsFade[256];
+uint32_t fsUsPush = 0, fsUsFrame = 0, fsUsN = 0;  // fuer "X": Zeit fuers Senden ans Display und das ganze Bild
 static int fsPreset = 0;
 static uint32_t fsPresetAt = 0, fsFrameNo = 0, fsHostAt = 0, fsPingAt = 0;
 static int8_t fsWave[FS_PTS];    // -31..31
@@ -518,6 +519,7 @@ void fsTouch(bool pressed) {
 }
 
 void fsFrame() {
+  uint32_t t0 = micros();
   uint32_t now = millis();
   if (remoteMode && now - fsPingAt > 1000) {
     hostSend("fs");  // Bridge soll feine Daten (F-Zeilen) schicken
@@ -552,11 +554,15 @@ void fsFrame() {
     if (two) fsString(fsText[1], FS_H - 12);
   }
   fsBuildPalette();
+  uint32_t t1 = micros();
   fsPush();
+  fsUsPush += micros() - t1;
   if (fsPreset != FX_PLASMA) {  // Plasma: fsPrev haelt die Abstandstabelle
     uint8_t *t = fsPrev;
     fsPrev = fsCur;
     fsCur = t;
   }
   fsFrameNo++;
+  fsUsFrame += micros() - t0;
+  fsUsN++;
 }
