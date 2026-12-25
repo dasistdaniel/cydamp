@@ -6,7 +6,8 @@
 """CYDamp-Bridge: macht den CYD zur Winamp-Fernbedienung fuer Spotify (oder jeden MPRIS-Player).
 
 Start:  uv run tools/spotify_bridge.py [--port /dev/ttyUSB0] [--player spotify,%any]
-Braucht: playerctl, parec (pipewire-pulse) fuers Spektrum.
+Braucht unter Linux: playerctl, pactl und parec (pipewire-pulse) fuers Spektrum.
+Unter Windows: Media-Sessions, Core Audio und WASAPI-Loopback (tools/media_win.py, Pakete siehe dort).
 """
 import argparse
 import io
@@ -27,8 +28,13 @@ import serial
 from PIL import Image, ImageOps
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import cydplat  # noqa: E402  (Ordner, Steuer-Socket - Linux/Windows)
 import screenshot  # noqa: E402  (PNG-Erzeugung + Anfrage-Datei, gleiches Verzeichnis)
 import spotify_api  # noqa: E402  (Spotify Web API: Wiedergabe auf anderen Geraeten, z.B. Echo)
+
+IS_WIN = cydplat.IS_WIN
+if IS_WIN:
+    import media_win  # noqa: E402
 
 API_PLAYER = "spotify-api"  # Pseudo-Player in der Liste fuer Spotify Connect (anderes Geraet)
 
@@ -65,7 +71,6 @@ FFT_N = 2048
 # Einstellungen der Bridge (setzt die Companion-App, tools/cydamp_tray.py); gelten sofort, ohne Neustart
 CONFIG_FILE = os.path.join(spotify_api.CONF_DIR, "config.json")
 CONFIG_DEFAULTS = dict(player="spotify,%any", weather_loc="", lyrics=True, spotify_api=True)
-CTL_SOCK = os.path.join(screenshot.REQ_DIR, "ctl.sock")  # Steuer-Socket fuer die App (eine JSON-Zeile hin, eine zurueck)
 CFG_POLL_S = 5  # so oft die Einstellungen des CYD abfragen (er kann sie auch per Touch aendern)
 
 
@@ -189,6 +194,23 @@ class PlayerWatch:
             self.proc.kill()
 
 
+class ParecSource:
+    """Mono-Samples (float32, Bereich wie int16) vom Monitor der Standard-Ausgabe (PipeWire/Pulse)."""
+
+    def __init__(self):
+        self.rate = RATE
+        self.proc = subprocess.Popen(["parec", "-d", "@DEFAULT_MONITOR@", "--raw", "--format=s16le", "--channels=1",
+                                      "--rate=%d" % RATE, "--latency-msec=20"],
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def read(self, n):
+        raw = self.proc.stdout.read(n * 2)
+        return np.frombuffer(raw, dtype="<i2").astype(np.float32) if raw else None
+
+    def close(self):
+        self.proc.kill()
+
+
 class Bridge:
     def __init__(self, port, config, use_api=True):
         self.config = config
@@ -223,7 +245,7 @@ class Bridge:
         self.lock = threading.Lock()
         self.poke = threading.Event()
         self.alive = True
-        self.watch = PlayerWatch(self.poke.set)  # neue Titel/Status sofort zum CYD
+        self.watch = (media_win.PlayerWatch if IS_WIN else PlayerWatch)(self.poke.set)  # neue Titel sofort zum CYD
         self.vol_dirty, self.vol_at, self.vol_proc = True, 0.0, None
         self.ser = serial.Serial()
         self.ser.port, self.ser.baudrate, self.ser.timeout = port, BAUD, 0.2
@@ -362,6 +384,8 @@ class Bridge:
 
     # ---------- playerctl ----------
     def pc(self, *args, player=None):
+        if IS_WIN:
+            return self.watch.control(player or self.current, *args)
         try:
             r = subprocess.run(
                 ["playerctl", "-p", player or self.current or self.player, *args],
@@ -508,6 +532,11 @@ class Bridge:
     # ---------- Systemlautstaerke (PipeWire/Pulse) ----------
     def volume_watch(self):
         """Merkt Aenderungen der Systemlautstaerke (statt pactl jede halbe Sekunde zu fragen)."""
+        if IS_WIN:  # Core Audio fragen ist billig: alle 1,5 s nachsehen
+            while self.alive:
+                self.vol_dirty = True
+                time.sleep(1.5)
+            return
         while self.alive:
             try:
                 self.vol_proc = subprocess.Popen(["pactl", "subscribe"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -525,6 +554,11 @@ class Bridge:
 
     def sink_get(self):
         self.vol_dirty, self.vol_at = False, time.time()
+        if IS_WIN:
+            lr = media_win.volume_get()
+            if lr:
+                self.set_vol_lr(*lr)
+            return
         try:
             out = subprocess.run(
                 ["pactl", "get-sink-volume", "@DEFAULT_SINK@"], capture_output=True, text=True, timeout=2
@@ -534,7 +568,9 @@ class Bridge:
         pct = [int(p) for p in re.findall(r"(\d+)%", out.split("\n")[0])]
         if not pct:
             return
-        left, right = (pct[0], pct[1]) if len(pct) >= 2 else (pct[0], pct[0])
+        self.set_vol_lr(*((pct[0], pct[1]) if len(pct) >= 2 else (pct[0], pct[0])))
+
+    def set_vol_lr(self, left, right):
         v = max(left, right)
         self.vol = min(v, 100)
         self.bal = 0 if v == 0 else round((right - left) / v * 100)
@@ -544,7 +580,10 @@ class Bridge:
         bal = max(-100, min(100, bal))
         left = round(vol * (1 - max(0, bal) / 100))
         right = round(vol * (1 - max(0, -bal) / 100))
-        subprocess.run(["pactl", "set-sink-volume", "@DEFAULT_SINK@", "%d%%" % left, "%d%%" % right], timeout=2)
+        if IS_WIN:
+            media_win.volume_set(left, right)
+        else:
+            subprocess.run(["pactl", "set-sink-volume", "@DEFAULT_SINK@", "%d%%" % left, "%d%%" % right], timeout=2)
         self.vol, self.bal = vol, bal
 
     # ---------- Player-Liste ----------
@@ -552,9 +591,16 @@ class Bridge:
     def friendly(inst):
         if inst == API_PLAYER:
             return "Spotify"
-        base = inst.split(".")[0]
-        names = dict(spotify="Spotify", firefox="Firefox", chromium="Chromium", chrome="Chrome", vlc="VLC", mpv="mpv")
-        return names.get(base, base[:1].upper() + base[1:])
+        low = inst.lower()
+        # Windows-App-Kennungen, z.B. "Spotify.exe", "SpotifyAB.SpotifyMusic_...!Spotify", "MSEdge",
+        # Firefox meldet sich als "308046B0AF4A39CB"
+        for key, name in (("spotify", "Spotify"), ("firefox", "Firefox"), ("308046b0af4a39cb", "Firefox"),
+                          ("msedge", "Edge"), ("chromium", "Chromium"), ("chrome", "Chrome"), ("vlc", "VLC"),
+                          ("mpv", "mpv"), ("zunemusic", "Media Player"), ("opera", "Opera"), ("brave", "Brave")):
+            if key in low:
+                return name
+        base = inst.split("#")[0].split("!")[-1].split(".")[0]
+        return base[:1].upper() + base[1:]
 
     def pick_current(self, infos):
         """Ausgewaehlter Player, sonst Startwunsch (z.B. spotify), sonst der spielende, sonst der erste."""
@@ -564,7 +610,7 @@ class Bridge:
             if want == "%any":
                 break
             for p in self.players:
-                if p.split(".")[0] == want:
+                if p.split(".")[0].lower() == want or self.friendly(p).lower() == want:
                     return p
         for p in self.players:
             if infos.get(p, ("",))[0] == "Playing":
@@ -586,7 +632,7 @@ class Bridge:
                 self.send(b"H\n")
                 # Uhrzeit fuer den Standby-Bildschirm: Unix-Zeit und Abstand der Ortszeit zu UTC (Sekunden)
                 if now - last_clock >= 30:
-                    self.send(b"Z %d %d\n" % (int(now), time.localtime(now).tm_gmtoff))
+                    self.send(b"Z %d %d\n" % (int(now), cydplat.utc_offset()))
                     if self.weather_line:
                         self.send(self.weather_line)  # auch nach einem Neustart des CYD bald wieder da
                     last_clock = now
@@ -664,24 +710,27 @@ class Bridge:
             self.poke.wait(0.5)
             self.poke.clear()
 
-    # ---------- Spektrum aus PipeWire ----------
-    def vis_loop(self):
+    # ---------- Spektrum: was gerade aus dem Lautsprecher kommt ----------
+    def audio_source(self):
+        """Linux: parec vom Monitor der Standard-Ausgabe; Windows: WASAPI-Loopback. None, wenn nicht moeglich."""
+        if IS_WIN:
+            try:
+                return media_win.LoopbackSource()
+            except Exception as e:
+                print("Kein Spektrum (WASAPI-Loopback):", e, file=sys.stderr)
+                return None
         if not shutil.which("parec"):
             print("parec fehlt - kein Spektrum", file=sys.stderr)
+            return None
+        return ParecSource()
+
+    def vis_loop(self):
+        src = self.audio_source()
+        if src is None:
             return
-        cmd = [
-            "parec",
-            "-d",
-            "@DEFAULT_MONITOR@",
-            "--raw",
-            "--format=s16le",
-            "--channels=1",
-            "--rate=%d" % RATE,
-            "--latency-msec=20",
-        ]
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        rate = src.rate
         win = np.hanning(FFT_N)
-        freqs = np.fft.rfftfreq(FFT_N, 1 / RATE)
+        freqs = np.fft.rfftfreq(FFT_N, 1 / rate)
 
         def bands(edges):
             # FFT-Bins je Band als Matrix, aufgefuellt mit dem ersten Bin des Bandes: so liefert
@@ -693,7 +742,7 @@ class Bridge:
 
         idx = bands(np.geomspace(50, 16000, BARS + 1))
         ring = np.zeros(FFT_N, dtype=np.float32)
-        chunk = RATE // 30  # ~30 Bilder/s
+        chunk = rate // 30  # ~30 Bilder/s
         norm = FFT_N / 4 * 32768
         tilt = np.linspace(0, 12, BARS)  # Hoehen anheben, wie Winamp
         fs_idx = bands(np.geomspace(40, 16000, FS_BARS + 1))
@@ -701,10 +750,9 @@ class Bridge:
         digits = lambda a: (np.asarray(a) + 48).astype(np.uint8).tobytes()  # Werte als Zeichen '0' + Wert
         try:
             while self.alive:
-                raw = proc.stdout.read(chunk * 2)
-                if not raw:
+                s = src.read(chunk)
+                if s is None:
                     break
-                s = np.frombuffer(raw, dtype="<i2").astype(np.float32)
                 ring = np.concatenate([ring[len(s):], s])
                 mag = np.abs(np.fft.rfft(ring * win)) / norm
                 db = 20 * np.log10(mag[idx].max(axis=1) + 1e-7) + tilt
@@ -718,7 +766,7 @@ class Bridge:
                     b = np.clip((db + 60) / 60 * FS_MAX, 0, FS_MAX).astype(int)
                     self.send(b"F " + digits(w) + b" " + digits(b) + b"\n")
         finally:
-            proc.kill()
+            src.close()
 
     @staticmethod
     def oscilloscope(ring, pts=WAVE_PTS, step=WAVE_STEP, top=VIS_H - 1):
@@ -946,16 +994,7 @@ class Bridge:
 
 def ctl_server(handle, alive):
     """Steuer-Socket: je Verbindung eine JSON-Zeile hin, eine zurueck. Nutzen Bridge (allein) und App."""
-    os.makedirs(os.path.dirname(CTL_SOCK), exist_ok=True)
-    try:
-        os.remove(CTL_SOCK)
-    except FileNotFoundError:
-        pass
-    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    srv.bind(CTL_SOCK)
-    os.chmod(CTL_SOCK, 0o600)  # nur du
-    mine = os.stat(CTL_SOCK).st_ino
-    srv.listen(4)
+    srv, cleanup = cydplat.ctl_listen()
     srv.settimeout(1)
     while alive():
         try:
@@ -979,16 +1018,12 @@ def ctl_server(handle, alive):
             except OSError:
                 pass
     srv.close()
-    try:
-        if os.stat(CTL_SOCK).st_ino == mine:  # nur den eigenen Socket wegraeumen, nicht den eines Nachfolgers
-            os.remove(CTL_SOCK)
-    except FileNotFoundError:
-        pass
+    cleanup()
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--port", default="/dev/ttyUSB0")
+    ap.add_argument("--port", default="COM3" if IS_WIN else "/dev/ttyUSB0")
     ap.add_argument("--player", help="playerctl -p Wert (Default aus config.json: spotify, sonst irgendeiner)")
     ap.add_argument("--wetter-ort", help="Ort fuers Wetter, z.B. Berlin (Default aus config.json, sonst per IP)")
     ap.add_argument("--spotify-login", metavar="CLIENT_ID",
@@ -999,7 +1034,7 @@ def main():
     if a.spotify_login:
         spotify_api.login(a.spotify_login)
         return
-    if not shutil.which("playerctl"):
+    if not IS_WIN and not shutil.which("playerctl"):
         sys.exit("playerctl fehlt:  sudo pacman -S playerctl")
     sys.stdout.reconfigure(line_buffering=True)
     cfg = load_config()

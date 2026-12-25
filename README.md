@@ -51,7 +51,7 @@ Skins sind nicht im Repository enthalten (fremdes Urheberrecht). Eigene klassisc
 in den Ordner `skins/` legen; der Build wandelt sie mit `tools/skin2c.py` in `src/skins_gen.h` um.
 Ohne Skins gibt es den eingebauten Look. Getestet mit „Winamp3 Classified" und „Winamp5 Classified".
 
-## Companion-App (Linux)
+## Companion-App (Linux und Windows)
 
 `tools/cydamp_tray.py` ist eine Tray-App (PySide6), die die Bridge enthält:
 
@@ -59,20 +59,37 @@ Ohne Skins gibt es den eingebauten Look. Getestet mit „Winamp3 Classified" und
 uv run --script tools/cydamp_tray.py
 ```
 
-- verbindet sich automatisch, sobald der CYD eingesteckt wird (`/dev/cydamp` oder der CH340-Port)
+- verbindet sich automatisch, sobald der CYD eingesteckt wird (`/dev/cydamp`, der CH340-Port bzw. unter
+  Windows dessen COM-Port)
 - Einstellungen für Anzeige, Audio-Ausgabe, Player, Wetter-Ort und Liedtexte
 - **Live-Bildschirm:** zeichnet nach, was der CYD gerade zeigt (ohne Vollbild-Effekte); Klicks wirken
   wie Fingertipps am Gerät. Öffnen per Doppelklick aufs Tray-Icon oder mit `--sim`.
 - optionale Spotify-Web-API-Anmeldung (eigene Client-ID, PKCE) für Cover und Infos
 
-Braucht `playerctl` und `parec` (pipewire-pulse) für das Spektrum. Der Live-Bildschirm nutzt die Schriften
-aus `.pio/libdeps`, braucht also einmal einen Firmware-Build.
+**Linux:** braucht `playerctl`, `pactl` und `parec` (pipewire-pulse) für Player, Lautstärke und Spektrum.
+
+**Windows (10/11):**
+
+1. [uv](https://docs.astral.sh/uv/) installieren, z. B. `winget install --id=astral-sh.uv -e`.
+2. `tools\cydamp_windows.cmd` doppelklicken. Beim ersten Start lädt uv die Pakete (eine Minute), danach
+   erscheint das Symbol im Infobereich der Taskleiste.
+3. Den CYD einstecken. Fehlt der Treiber für den USB-Seriell-Chip (CH340), holt Windows ihn meist selbst,
+   sonst gibt es ihn beim Hersteller WCH.
+
+Unter Windows kommen Titel, Cover und Steuerung aus den Windows-Media-Sitzungen (alles, was im
+Lautstärke-Popup von Windows erscheint: Spotify, Browser, VLC, Media Player …), Lautstärke und Balance von der
+Standard-Ausgabe, das Spektrum per WASAPI-Loopback. Der Autostart („Beim Anmelden starten") trägt die App für
+deinen Benutzer in der Registry ein (`HKCU\…\Run`). Einstellungen liegen in `%APPDATA%\cydamp`, das Log in
+`%LOCALAPPDATA%\cydamp\app.log`.
+
+Der Live-Bildschirm nutzt die Schriften aus `.pio/libdeps`, braucht also einmal einen Firmware-Build
+(auf demselben Rechner).
 
 Weitere Werkzeuge in `tools/`:
 
 - `spotify_bridge.py`: die Bridge allein, ohne Tray
-- `screenshot.py`: Bildschirmfoto vom CYD über USB
-- `99-cydamp.rules`: udev-Regel für den festen Namen `/dev/cydamp`
+- `screenshot.py`: Bildschirmfoto vom CYD über USB (geht über die laufende App, falls sie den Port hält)
+- `99-cydamp.rules`: udev-Regel für den festen Namen `/dev/cydamp` (Linux)
 - `pio_bridge.py`: gibt den Port vor dem Flashen frei
 
 ## Lizenz

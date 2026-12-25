@@ -22,7 +22,10 @@ import urllib.parse
 import urllib.request
 import webbrowser
 
-CONF_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "cydamp")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import cydplat  # noqa: E402
+
+CONF_DIR = cydplat.CONF_DIR
 TOKEN_FILE = os.path.join(CONF_DIR, "spotify_token.json")
 REDIRECT = "http://127.0.0.1:8888/callback"  # Spotify erlaubt nur 127.0.0.1, nicht "localhost"
 SCOPES = "user-read-playback-state user-modify-playback-state user-read-currently-playing"

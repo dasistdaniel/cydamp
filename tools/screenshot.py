@@ -4,7 +4,7 @@
 Laeuft die CYDamp-Bridge, holt sie das Bild ueber ihre bestehende Verbindung (Remote-Modus bleibt sichtbar).
 Sonst wird der Port direkt geoeffnet (der CYD startet dabei neu).
 
-Aufruf: screenshot.py [port] [ausgabe.png]
+Aufruf: screenshot.py [port] [ausgabe.png]   (port z.B. /dev/cydamp oder COM5; laeuft die App, egal)
 """
 import os
 import struct
@@ -13,8 +13,11 @@ import sys
 import time
 import zlib
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import cydplat  # noqa: E402
+
 W, H = 320, 240
-REQ_DIR = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "cydamp")
+REQ_DIR = cydplat.RUNTIME_DIR
 REQ_FILE = os.path.join(REQ_DIR, "screenshot.req")
 CMD_FILE = os.path.join(REQ_DIR, "command.req")  # beliebige Zeile, die die Bridge an den CYD weiterreicht
 
@@ -43,24 +46,13 @@ def to_png(data, path):
 
 def bridge_active():
     """Haelt eine Bridge (CYDamp-App oder allein laufend) den Port? Dann geht alles ueber sie."""
-    import json
-    import socket
-
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-            s.settimeout(3)
-            s.connect(os.path.join(REQ_DIR, "ctl.sock"))
-            s.sendall(b'{"op": "state"}\n')
-            data = b""
-            while not data.endswith(b"\n"):
-                chunk = s.recv(65536)
-                if not chunk:
-                    break
-                data += chunk
-        return bool(json.loads(data).get("connected"))
-    except (OSError, ValueError):
-        r = subprocess.run(["systemctl", "--user", "is-active", "cydamp-bridge.service"], capture_output=True, text=True)
-        return r.stdout.strip() == "active"
+    r = cydplat.ctl_request(dict(op="state"))
+    if r is not None:
+        return bool(r.get("connected"))
+    if cydplat.IS_WIN:
+        return False
+    r = subprocess.run(["systemctl", "--user", "is-active", "cydamp-bridge.service"], capture_output=True, text=True)
+    return r.stdout.strip() == "active"
 
 
 def via_bridge(outp):
@@ -136,7 +128,7 @@ def main():
         i = args.index("--skin")
         skin = args[i + 1]
         del args[i:i + 2]
-    port = args[0] if len(args) > 0 else "/dev/cydamp"
+    port = args[0] if len(args) > 0 else ("COM3" if cydplat.IS_WIN else "/dev/cydamp")
     outp = os.path.abspath(args[1] if len(args) > 1 else "screenshot.png")
     if skin is not None:
         send_command(port, "K " + skin)

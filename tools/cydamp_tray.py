@@ -1,17 +1,27 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["PySide6", "pyserial", "numpy", "pillow"]
+# dependencies = [
+#   "PySide6", "pyserial", "numpy", "pillow",
+#   "winrt-runtime; sys_platform == 'win32'",
+#   "winrt-Windows.Foundation; sys_platform == 'win32'",
+#   "winrt-Windows.Foundation.Collections; sys_platform == 'win32'",
+#   "winrt-Windows.Media; sys_platform == 'win32'",
+#   "winrt-Windows.Media.Control; sys_platform == 'win32'",
+#   "winrt-Windows.Storage.Streams; sys_platform == 'win32'",
+#   "pycaw; sys_platform == 'win32'", "comtypes; sys_platform == 'win32'",
+#   "PyAudioWPatch; sys_platform == 'win32'",
+# ]
 # ///
 """CYDamp Companion: Tray-Symbol, Einstellungsfenster und die Bridge zum CYD in einem Programm.
 
 Start:  uv run --script tools/cydamp_tray.py [--show | --sim]   (--sim: Live-Bildschirm)
-Sucht den CYD (/dev/cydamp bzw. den CH340-Port), verbindet die Bridge, sobald er eingesteckt wird, und
+        Windows ohne Konsolenfenster: uvw run --script tools/cydamp_tray.py  (oder tools/cydamp_windows.cmd)
+Sucht den CYD (/dev/cydamp bzw. den CH340-Port, unter Windows dessen COM-Port), verbindet die Bridge, sobald er eingesteckt wird, und
 stellt den Steuer-Socket bereit (fuer tools/screenshot.py und das Freigeben des Ports beim Flashen).
 """
 import json
 import os
-import socket
 import sys
 import threading
 import time
@@ -26,15 +36,16 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox,
 
 TOOLS = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, TOOLS)
+import cydplat  # noqa: E402  (Ordner, Steuer-Socket - Linux/Windows)
 import numpy as np  # noqa: E402
 import serial.tools.list_ports  # noqa: E402
 import spotify_api  # noqa: E402  (nur Standardbibliothek; Anmeldung im Browser)
 import spotify_bridge as bridge  # noqa: E402
 
-CTL_SOCK = bridge.CTL_SOCK
 AUTOSTART = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "autostart",
-                         "cydamp-tray.desktop")
-LOG_FILE = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")), "cydamp", "app.log")
+                         "cydamp-tray.desktop")  # Linux; Windows: Registry (autostart_on/autostart_set)
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+LOG_FILE = os.path.join(cydplat.CACHE_DIR, "app.log")
 CH340 = (0x1A86, 0x7523)  # USB-Seriell-Chip des CYD
 HOST = None  # BridgeHost dieser App; ctl() fragt ihn direkt statt ueber den Socket
 INSTANCE = "cydamp-tray"  # nur eine App gleichzeitig: ein zweiter Start holt das Fenster nach vorn
@@ -46,8 +57,51 @@ PLAYER_PREFS = [("Spotify zuerst, sonst der spielende", "spotify,%any"),
 STATUS_DE = dict(Playing="spielt", Paused="pausiert", Stopped="gestoppt")
 
 
+def autostart_cmd():
+    """Startbefehl fuer den Autostart: uv mit vollem Pfad (Autostart kennt den PATH der Shell evtl. nicht);
+    unter Windows uvw, das startet ohne Konsolenfenster."""
+    script = os.path.join(TOOLS, "cydamp_tray.py")
+    if cydplat.IS_WIN:
+        uvw = bridge.shutil.which("uvw") or bridge.shutil.which("uv") or "uvw"
+        return '"%s" run --script "%s"' % (uvw, script)
+    return "%s run --script %s" % (bridge.shutil.which("uv") or "uv", script)
+
+
+def autostart_on():
+    if cydplat.IS_WIN:
+        import winreg
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+                winreg.QueryValueEx(k, "CYDamp")
+            return True
+        except OSError:
+            return False
+    return os.path.exists(AUTOSTART)
+
+
+def autostart_set(on):
+    if cydplat.IS_WIN:  # HKCU\...\Run: startet beim Anmelden, nur fuer diesen Benutzer
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+            if on:
+                winreg.SetValueEx(k, "CYDamp", 0, winreg.REG_SZ, autostart_cmd())
+            else:
+                try:
+                    winreg.DeleteValue(k, "CYDamp")
+                except FileNotFoundError:
+                    pass
+        return
+    if on:
+        os.makedirs(os.path.dirname(AUTOSTART), exist_ok=True)
+        with open(AUTOSTART, "w") as f:
+            f.write("[Desktop Entry]\nType=Application\nName=CYDamp\nComment=CYDamp Companion (Tray)\n"
+                    "Exec=%s\nIcon=audio-card\nX-GNOME-Autostart-enabled=true\n" % autostart_cmd())
+    elif os.path.exists(AUTOSTART):
+        os.remove(AUTOSTART)
+
+
 def find_port():
-    """/dev/cydamp (udev-Regel), sonst der erste CH340-Port (ohne Regel, spaeter auch der COM-Port unter Windows)."""
+    """/dev/cydamp (udev-Regel), sonst der erste CH340-Port (ohne Regel bzw. unter Windows der COM-Port)."""
     if os.path.exists("/dev/cydamp"):
         return "/dev/cydamp"
     for p in serial.tools.list_ports.comports():
@@ -153,20 +207,7 @@ def ctl(req, timeout=1.5):
             return HOST.handle(req)
         except Exception as e:
             return dict(error=str(e))
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-            s.settimeout(timeout)
-            s.connect(CTL_SOCK)
-            s.sendall(json.dumps(req).encode() + b"\n")
-            data = b""
-            while not data.endswith(b"\n"):
-                chunk = s.recv(65536)
-                if not chunk:
-                    break
-                data += chunk
-        return json.loads(data)
-    except (OSError, ValueError):
-        return None
+    return cydplat.ctl_request(req, timeout)
 
 
 def make_icon(on):
@@ -493,7 +534,7 @@ class Settings(QWidget):
         restart.clicked.connect(lambda: ctl(dict(op="restart")))
         f.addRow("", restart)
         self.autostart = QCheckBox("Beim Anmelden starten")
-        self.autostart.setChecked(os.path.exists(AUTOSTART))
+        self.autostart.setChecked(autostart_on())
         self.autostart.toggled.connect(self.set_autostart)
         f.addRow("", self.autostart)
         return w
@@ -569,14 +610,7 @@ class Settings(QWidget):
             QMessageBox.information(self, "CYDamp", "Bei Spotify angemeldet.")
 
     def set_autostart(self, on):
-        if on:
-            os.makedirs(os.path.dirname(AUTOSTART), exist_ok=True)
-            with open(AUTOSTART, "w") as f:
-                f.write("[Desktop Entry]\nType=Application\nName=CYDamp\nComment=CYDamp Companion (Tray)\n"
-                        "Exec=%s run --script %s\nIcon=audio-card\nX-GNOME-Autostart-enabled=true\n"
-                        % (bridge.shutil.which("uv") or "uv", os.path.join(TOOLS, "cydamp_tray.py")))
-        elif os.path.exists(AUTOSTART):
-            os.remove(AUTOSTART)
+        autostart_set(on)
 
     # ---------- Anzeige aus dem Zustand der Bridge ----------
     def sync(self, st):
@@ -755,7 +789,7 @@ def main():
     print(time.strftime("%Y-%m-%d %H:%M:%S"), "CYDamp-App startet")
     if not QSystemTrayIcon.isSystemTrayAvailable():
         print("Kein System-Tray gefunden - zeige nur das Fenster.", file=sys.stderr)
-    for tool in ("playerctl", "pactl", "parec"):
+    for tool in () if cydplat.IS_WIN else ("playerctl", "pactl", "parec"):
         if not bridge.shutil.which(tool):
             print("Fehlt:", tool, file=sys.stderr)
     global HOST

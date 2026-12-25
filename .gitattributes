@@ -1,0 +1,2 @@
+# Windows-Startskript braucht CRLF-Zeilenenden
+*.cmd text eol=crlf

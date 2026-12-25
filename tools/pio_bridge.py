@@ -1,35 +1,25 @@
 # PlatformIO-Hook: gibt den CYD-Port waehrend des Flashens frei.
 # Laeuft die CYDamp-App (tools/cydamp_tray.py), bittet er sie ueber ihren Steuer-Socket, die Verbindung kurz zu
 # trennen; sonst haelt er wie frueher den systemd-Dienst cydamp-bridge an (falls die Bridge allein laeuft).
-import json
 import os
-import socket
 import subprocess
+import sys
 
 Import("env")  # noqa: F821 (von PlatformIO bereitgestellt)
 
-CTL_SOCK = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "cydamp", "ctl.sock")
+sys.path.insert(0, os.path.join(env.subst("$PROJECT_DIR"), "tools"))  # noqa: F821
+import cydplat  # noqa: E402  (Steuer-Socket - Linux/Windows)
+
 was = dict(app=False, service=False)
 
 
 def _ctl(op, timeout=8):
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-            s.settimeout(timeout)
-            s.connect(CTL_SOCK)
-            s.sendall(json.dumps(dict(op=op)).encode() + b"\n")
-            data = b""
-            while not data.endswith(b"\n"):
-                chunk = s.recv(4096)
-                if not chunk:
-                    break
-                data += chunk
-        return json.loads(data)
-    except (OSError, ValueError):
-        return None
+    return cydplat.ctl_request(dict(op=op), timeout)
 
 
 def _systemctl(*args):
+    if cydplat.IS_WIN:  # dort gibt es nur die App
+        return subprocess.CompletedProcess(args, 1, "", "")
     return subprocess.run(["systemctl", "--user", *args, "cydamp-bridge.service"], capture_output=True, text=True)
 
 
