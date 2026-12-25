@@ -901,6 +901,18 @@ class App:
             self.win.sync(st)
 
 
+def in_terminal():
+    """Laeuft die App sichtbar in einem Terminal? Sonst (Autostart) gehen die Ausgaben ins Log.
+    Windows: unter uvw haengt stdout am NUL-Geraet, und das meldet isatty() - deshalb fragen, ob es ueberhaupt
+    eine Konsole gibt (im Windows Terminal gilt deren Fenster als unsichtbar, existiert aber)."""
+    if not sys.stdout or not sys.stdout.isatty():
+        return False
+    if cydplat.IS_WIN:
+        import ctypes
+        return bool(ctypes.windll.kernel32.GetConsoleWindow())
+    return True
+
+
 def main():
     if cydplat.IS_WIN:
         # Eigene App-Kennung: sonst ordnet die Taskleiste die Fenster python.exe zu und zeigt dessen Symbol
@@ -922,7 +934,7 @@ def main():
     QLocalServer.removeServer(INSTANCE)
     server = QLocalServer()
     server.listen(INSTANCE)
-    if not sys.stdout or not sys.stdout.isatty():  # Autostart: Ausgaben der Bridge in eine Logdatei
+    if not in_terminal():  # Autostart: Ausgaben der Bridge in eine Logdatei
         os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
         mode = "w" if os.path.exists(LOG_FILE) and os.path.getsize(LOG_FILE) > 1_000_000 else "a"
         sys.stdout = sys.stderr = open(LOG_FILE, mode, buffering=1, encoding="utf-8")

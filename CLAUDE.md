@@ -47,10 +47,11 @@ Windows. Überblick für Menschen: `README.md`. Code-Kommentare und Texte sind d
 | Autostart | `~/.config/autostart/cydamp-tray.desktop` | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` „CYDamp" |
 
 **Stand Windows:** unter Windows 11 echt getestet (`windows-test/windows_test.py` für die Einzelteile, dann die App
-mit CYD per USB): Player, Cover, Lautstärke, Spektrum, Liedtext, Wetter, Build (`pio run`) und Simulation laufen.
-Ausgaben ohne Hardware-Lautstärke (HDMI) regelt Windows in Software, der Loopback ist dann leiser –
-`LoopbackSource` rechnet das heraus. Noch nicht unter Windows geprüft: Flashen mit `pio`, WLAN-Betrieb, Autostart.
-Fehler landen im Log; der Rest der Bridge läuft weiter, wenn ein Teil scheitert.
+mit CYD per USB): Player, Cover, Lautstärke, Spektrum, Liedtext, Wetter, Build/Flashen (`pio`), Simulation,
+WLAN-Betrieb und Autostart laufen. Ausgaben ohne Hardware-Lautstärke (HDMI) regelt Windows in Software, der
+Loopback ist dann leiser – `LoopbackSource` rechnet das heraus. Fehler landen im Log; der Rest der Bridge läuft
+weiter, wenn ein Teil scheitert. Unter `uvw` (Autostart) hängt stdout am NUL-Gerät, das `isatty()` meldet –
+`in_terminal()` fragt deshalb nach einer Konsole.
 
 ## Serielles Protokoll (460800 Baud, eine Zeile je Nachricht)
 
@@ -83,6 +84,9 @@ Aus Python: `cydplat.ctl_request(dict(op="state"))`.
 
 ## Testen
 
+- Claude-Desktop-App unter Windows: Prozesse aus dem Bash-Werkzeug sehen `%APPDATA%`/`%LOCALAPPDATA%` (und
+  HKCU) nur als private Kopie. Eine dort gestartete App hat eigene Einstellungen und ein eigenes Log; für
+  echte Tests (Autostart, Konfig) die App im Terminal-Panel starten (`run_in_terminal`).
 - Firmware: `pio run` (Build), `pio run -t upload` (die laufende App gibt den Port automatisch frei).
 - App-Code statisch: `uvx pyflakes tools/*.py`.
 - Simulation gegen das Gerät: `ctl_request(dict(op="simshot", path=...))` und gleich danach
