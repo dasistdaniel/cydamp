@@ -2715,6 +2715,9 @@ void setup() {
   Serial.setRxBufferSize(4096);
   Serial.begin(460800);
   randomSeed(esp_random());
+  // BLE wird nie gebraucht (Bluetooth-Ausgabe nur klassisch, siehe btStartStack). Die Bibliothek haelt den
+  // Controller-Speicher sonst ab dem Start reserviert - schon jetzt freigeben, dann hat jeder Modus mehr Heap.
+  esp_bt_controller_mem_release(ESP_BT_MODE_BLE);
 
   prefs.begin("cydamp", false);
   volume = prefs.getInt("vol", 60);

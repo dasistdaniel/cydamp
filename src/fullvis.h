@@ -12,7 +12,12 @@
 
 bool fsActive = false;
 static uint8_t *fsCur = nullptr, *fsPrev = nullptr;
-static uint16_t *fsMap = nullptr;  // Quelle jedes Pixels im vorigen Bild
+// Verzerrung der Rueckkopplung (Zoom/Drehung/Verschiebung) als lineare Abbildung in 16.16-Festkomma: Quelle
+// von Pixel (x, y) = (x0 + x*ax + y*bx, y0 + x*ay + y*by). Live gerechnet statt als Tabelle (sparte 38,4 KB).
+static struct {
+  int32_t x0, y0, ax, ay, bx, by;
+  bool ident, jitter;
+} fsWarp;
 static uint16_t fsPal[256];        // RGB565, Bytes getauscht (pushPixels schickt Speicher-Reihenfolge)
 static uint8_t fsFade[256];
 static int fsPreset = 0;
@@ -39,8 +44,11 @@ static float fsPh[4];
 // Sternenfeld
 #define FS_STARS 220
 static float fsStX[FS_STARS], fsStY[FS_STARS], fsStZ[FS_STARS];
-// Cover-Effekt: echtes RGB565-Bild (nutzt den Speicher von fsMap, 160x120x2 Byte)
-#define fsRGB fsMap
+// Cover-Effekt: echtes RGB565-Bild, 160x120x2 Byte = genau fsCur + fsPrev (beide braucht er sonst nicht):
+// obere Haelfte in fsCur, untere in fsPrev
+static inline uint16_t *fsRgbRow(int y) {
+  return (uint16_t *)(y < FS_H / 2 ? fsCur : fsPrev) + (y % (FS_H / 2)) * FS_W;
+}
 
 void fullRedraw();
 
@@ -115,17 +123,38 @@ static void fsShowText(const char *t, uint32_t ms) {
 
 // ---------- Effekte ----------
 static void fsBuildMap(float zoom, float rot, float dy, bool jitter) {
-  const float cx = (FS_W - 1) / 2.0f, cy = (FS_H - 1) / 2.0f;
-  float cs = cosf(rot), sn = sinf(rot);
-  for (int y = 0; y < FS_H; y++)
-    for (int x = 0; x < FS_W; x++) {
-      float px = x - cx, py = y - cy;
-      float sx = cx + (px * cs - py * sn) * zoom;
-      float sy = cy + (px * sn + py * cs) * zoom + dy;
-      if (jitter) sx += (int)((x * 7 + y * 13) % 3) - 1;  // Flackern fuer Feuer
-      int ix = constrain((int)lroundf(sx), 0, FS_W - 1), iy = constrain((int)lroundf(sy), 0, FS_H - 1);
-      fsMap[y * FS_W + x] = iy * FS_W + ix;
+  const float cx = (FS_W - 1) / 2.0f, cy = (FS_H - 1) / 2.0f, F = 65536.0f;
+  float cs = cosf(rot) * zoom, sn = sinf(rot) * zoom;
+  // sx = cx + (x-cx)*cs - (y-cy)*sn,  sy = cy + (x-cx)*sn + (y-cy)*cs + dy; +0.5 zum Runden
+  fsWarp.ax = lroundf(cs * F), fsWarp.bx = lroundf(-sn * F);
+  fsWarp.ay = lroundf(sn * F), fsWarp.by = lroundf(cs * F);
+  fsWarp.x0 = lroundf((cx - cx * cs + cy * sn + 0.5f) * F);
+  fsWarp.y0 = lroundf((cy - cx * sn - cy * cs + dy + 0.5f) * F);
+  fsWarp.jitter = jitter;  // Flackern fuer Feuer
+  fsWarp.ident = zoom == 1.0f && rot == 0.0f && dy == 0.0f && !jitter;
+}
+
+// Rueckkopplung: voriges Bild verzerrt und abgedunkelt nach fsCur
+static void fsFeedback() {
+  if (fsWarp.ident) {
+    for (int i = 0; i < FS_W * FS_H; i++) fsCur[i] = fsFade[fsPrev[i]];
+    return;
+  }
+  uint8_t *out = fsCur;
+  for (int y = 0; y < FS_H; y++) {
+    int32_t sx = fsWarp.x0 + y * fsWarp.bx, sy = fsWarp.y0 + y * fsWarp.by;
+    int j = (y * 13) % 3;  // (x*7 + y*13) % 3, laeuft mit x um 1 weiter
+    for (int x = 0; x < FS_W; x++, sx += fsWarp.ax, sy += fsWarp.ay) {
+      int ix = sx >> 16, iy = sy >> 16;
+      if (fsWarp.jitter) {
+        ix += j - 1;
+        if (++j == 3) j = 0;
+      }
+      ix = ix < 0 ? 0 : ix >= FS_W ? FS_W - 1 : ix;
+      iy = iy < 0 ? 0 : iy >= FS_H ? FS_H - 1 : iy;
+      *out++ = fsFade[fsPrev[iy * FS_W + ix]];
     }
+  }
 }
 
 static void fsBuildFade(float mul, int sub) {
@@ -155,11 +184,13 @@ static void fsSelectPreset(int p) {
   fsPreset = (p + FX_COUNT) % FX_COUNT;
   if (fsPreset == FX_COVER && !fsHaveCover()) fsPreset = (fsPreset + 1) % FX_COUNT;  // ohne Cover ueberspringen
   fsPresetAt = millis();
+  memset(fsPrev, 0, FS_W * FS_H);
   switch (fsPreset) {
     case FX_PLASMA:
-      // fsMap dient hier als Tabelle: Abstand jedes Pixels zur Mitte
+      // fsPrev dient hier als Tabelle (Plasma braucht keine Rueckkopplung): Abstand jedes Pixels zur Mitte.
+      // Genutzt wird nur (Abstand + Phase) & 255, also reichen die unteren 8 Bit.
       for (int y = 0; y < FS_H; y++)
-        for (int x = 0; x < FS_W; x++) fsMap[y * FS_W + x] = (uint16_t)(sqrtf((x - 80) * (x - 80) + (y - 60) * (y - 60)) * 5);
+        for (int x = 0; x < FS_W; x++) fsPrev[y * FS_W + x] = (uint8_t)(int)(sqrtf((x - 80) * (x - 80) + (y - 60) * (y - 60)) * 5);
       break;
     case FX_STARS:
       fsBuildMap(1.0f, 0, 0, false), fsBuildFade(0.6f, 10);
@@ -167,7 +198,7 @@ static void fsSelectPreset(int p) {
       break;
     case FX_COVER:
       for (int y = 0; y < FS_H; y++)
-        for (int x = 0; x < FS_W; x++) fsRGB[y * FS_W + x] = fsCoverAt((x - 20) * COVER_W / 120, y * COVER_H / 120);
+        for (int x = 0; x < FS_W; x++) fsRgbRow(y)[x] = fsCoverAt((x - 20) * COVER_W / 120, y * COVER_H / 120);
       break;
   }
   switch (fsPreset) {
@@ -177,7 +208,6 @@ static void fsSelectPreset(int p) {
     case FX_STARGATE: fsBuildMap(1.05f, -0.03f, 0, false), fsBuildFade(0.95f, 3); break;
     case FX_CLASSIC: fsBuildMap(1.0f, 0, 0, false), fsBuildFade(0.0f, 0); break;
   }
-  memset(fsPrev, 0, FS_W * FS_H);
   fsShowText(FX_NAMES[fsPreset], 1500);
 }
 
@@ -321,7 +351,7 @@ static void fsDrawAudio() {
       int p0 = (int)fsPh[0], p1 = (int)fsPh[1], p2 = (int)fsPh[2], p3 = (int)fsPh[3];
       for (int y = 0; y < FS_H; y++) {
         uint8_t *row = fsCur + y * FS_W;
-        const uint16_t *dist = fsMap + y * FS_W;
+        const uint8_t *dist = fsPrev + y * FS_W;
         int vy = fsSin[(y * 4 + p1) & 255];
         for (int x = 0; x < FS_W; x++)
           row[x] = (fsSin[(x * 3 + p0) & 255] + vy + fsSin[((x + y) * 2 + p2) & 255] + fsSin[(dist[x] + p3) & 255]) >> 2;
@@ -386,14 +416,14 @@ static void fsCoverFrame() {
   float t = fsFrameNo * 0.09f;
   bool beat = fsBeat >= 6;
   for (int y = FS_H - 1; y >= 0; y--) {
-    uint16_t *row = fsRGB + y * FS_W;
+    uint16_t *row = fsRgbRow(y);
     memcpy(tmp, row, sizeof(tmp));
     int dx = (int)lroundf(sinf(y * 0.13f + t) * wob);
     int v = (int)((y - 60) * zoom) + COVER_H / 2;
     for (int x = 0; x < FS_W; x++) {
       bool down = y > 0 && ((x * 37 + y * 11 + fsFrameNo * 5) & 7) < drip;
       int sx = constrain(x + dx, 0, FS_W - 1);
-      uint16_t prev = down ? fsRGB[(y - 1) * FS_W + sx] : tmp[sx];
+      uint16_t prev = down ? fsRgbRow(y - 1)[sx] : tmp[sx];
       uint16_t cov = fsCoverAt((int)((x - 80) * zoom) + COVER_W / 2, v);
       uint16_t half = fsAvg(prev, cov);
       row[x] = beat ? half : fsAvg(prev, half);
@@ -403,7 +433,7 @@ static void fsCoverFrame() {
   tft.startWrite();
   tft.setAddrWindow(0, 0, 320, 240);
   for (int y = 0; y < FS_H; y++) {
-    const uint16_t *row = fsRGB + y * FS_W;
+    const uint16_t *row = fsRgbRow(y);
     for (int x = 0; x < FS_W; x++) line[2 * x] = line[2 * x + 1] = fsSwap(row[x]);
     tft.pushPixels(line, 320);
     tft.pushPixels(line, 320);
@@ -427,15 +457,12 @@ static void fsPush() {
 // ---------- Ein/Aus ----------
 void fsEnter() {
   if (fsActive) return;
-  // groessten Puffer zuerst: mit WLAN ist der Speicher zerstueckelt (groesster freier Block ~50 KB)
-  fsMap = (uint16_t *)malloc(FS_W * FS_H * 2);
   fsCur = (uint8_t *)malloc(FS_W * FS_H);
   fsPrev = (uint8_t *)malloc(FS_W * FS_H);
-  if (!fsCur || !fsPrev || !fsMap) {
+  if (!fsCur || !fsPrev) {
     host.printf("#Vollbild: zu wenig Speicher (frei %u, Block %u)\n", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
-    free(fsCur), free(fsPrev), free(fsMap);
+    free(fsCur), free(fsPrev);
     fsCur = fsPrev = nullptr;
-    fsMap = nullptr;
     return;
   }
   int prev = 1;
@@ -460,9 +487,8 @@ void fsEnter() {
 void fsExit() {
   if (!fsActive) return;
   fsActive = false;
-  free(fsCur), free(fsPrev), free(fsMap);
+  free(fsCur), free(fsPrev);
   fsCur = fsPrev = nullptr;
-  fsMap = nullptr;
   prefs.putInt("fx", fsPreset);
   fullRedraw();
 }
@@ -517,8 +543,7 @@ void fsFrame() {
     }
   }
   // Rueckkopplung: voriges Bild verzerrt und abgedunkelt uebernehmen (Plasma malt alles neu)
-  if (fsPreset != FX_PLASMA)
-    for (int i = 0; i < FS_W * FS_H; i++) fsCur[i] = fsFade[fsPrev[fsMap[i]]];
+  if (fsPreset != FX_PLASMA) fsFeedback();
   fsDrawAudio();
   // Text kommt in den Rueckkopplungs-Puffer erst nach dem Kopieren -> er hinterlaesst Spuren wie bei MilkDrop
   if (now < fsTextUntil) {
@@ -528,8 +553,10 @@ void fsFrame() {
   }
   fsBuildPalette();
   fsPush();
-  uint8_t *t = fsPrev;
-  fsPrev = fsCur;
-  fsCur = t;
+  if (fsPreset != FX_PLASMA) {  // Plasma: fsPrev haelt die Abstandstabelle
+    uint8_t *t = fsPrev;
+    fsPrev = fsCur;
+    fsCur = t;
+  }
   fsFrameNo++;
 }
