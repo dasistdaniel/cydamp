@@ -1,0 +1,70 @@
+# CYDamp
+
+Ein Winamp-Nachbau („It really whips the llama's ass") für das **Cheap Yellow Display** (ESP32-2432S028R):
+MP3-Player mit Touch-Bedienung, Winamp-Skins und Visualisierung, Ausgabe über den eingebauten Lautsprecher
+oder einen Bluetooth-Lautsprecher. Am PC wird der CYD zusätzlich zur Winamp-Fernbedienung für Spotify bzw.
+jeden MPRIS-Player unter Linux.
+
+## Funktionen
+
+- **MP3-Player:** spielt MP3s von der SD-Karte (FAT32, beliebige Unterordner). Ohne SD-Karte laufen eingebaute
+  Demo-Titel (`data/`, synthetisch erzeugt mit `tools/make_demo.py`).
+- **Winamp-Look:** Hauptfenster mit Spektrum bzw. Oszilloskop, Lauftext, Lautstärke, Balance und Playlist.
+  Klassische Winamp-Skins (`.wsz`) werden beim Build eingebaut (siehe unten).
+- **Vollbild-Visualisierungen**, Cover-Vollansicht mit Liedtext, Standby-Uhr mit Wetter.
+- **Audio-Ausgabe:** interner Lautsprecher (DAC an GPIO26) oder Bluetooth-Lautsprecher (A2DP). Die Suche
+  pausiert nach 60 s und läuft per Play oder im Menü weiter.
+- **Fernsteuerung (Linux):** Titel, Cover, Spektrum, Liedtext und Wetter kommen vom PC; die Knöpfe am CYD
+  steuern den Player.
+
+## Hardware
+
+- ESP32-2432S028R („Cheap Yellow Display", ILI9341 320×240, XPT2046 Touch, SD-Slot)
+- optional ein kleiner Lautsprecher (z. B. 8 Ω / 2 W) am Lautsprecher-Anschluss
+
+Stimmen Farben oder Touch-Achsen nicht, helfen die Hinweise in `platformio.ini` bzw. die
+Touch-Kalibrierung oben in `src/main.cpp`.
+
+## Firmware bauen und flashen
+
+Voraussetzungen: [PlatformIO](https://platformio.org/) und [uv](https://docs.astral.sh/uv/) (für die
+Skin-Umwandlung beim Build).
+
+```bash
+pio run -t upload
+```
+
+### Winamp-Skins
+
+Skins sind nicht im Repository enthalten (fremdes Urheberrecht). Eigene klassische Winamp-Skins (`.wsz`)
+in den Ordner `skins/` legen; der Build wandelt sie mit `tools/skin2c.py` in `src/skins_gen.h` um.
+Ohne Skins gibt es den eingebauten Look. Getestet mit „Winamp3 Classified" und „Winamp5 Classified".
+
+## Companion-App (Linux)
+
+`tools/cydamp_tray.py` ist eine Tray-App (PySide6), die die Bridge enthält:
+
+```bash
+uv run --script tools/cydamp_tray.py
+```
+
+- verbindet sich automatisch, sobald der CYD eingesteckt wird (`/dev/cydamp` oder der CH340-Port)
+- Einstellungen für Anzeige, Audio-Ausgabe, Player, Wetter-Ort und Liedtexte
+- **Live-Bildschirm:** zeichnet nach, was der CYD gerade zeigt (ohne Vollbild-Effekte); Klicks wirken
+  wie Fingertipps am Gerät. Öffnen per Doppelklick aufs Tray-Icon oder mit `--sim`.
+- optionale Spotify-Web-API-Anmeldung (eigene Client-ID, PKCE) für Cover und Infos
+
+Braucht `playerctl` und `parec` (pipewire-pulse) für das Spektrum. Der Live-Bildschirm nutzt die Schriften
+aus `.pio/libdeps`, braucht also einmal einen Firmware-Build.
+
+Weitere Werkzeuge in `tools/`:
+
+- `spotify_bridge.py`: die Bridge allein, ohne Tray
+- `screenshot.py`: Bildschirmfoto vom CYD über USB
+- `99-cydamp.rules`: udev-Regel für den festen Namen `/dev/cydamp`
+- `pio_bridge.py`: gibt den Port vor dem Flashen frei
+
+## Lizenz
+
+GPL-3.0, siehe [LICENSE](LICENSE). Verwendete Bibliotheken: TFT_eSPI (FreeBSD), ESP8266Audio (GPL-3.0),
+ESP32-A2DP (Apache-2.0).

@@ -1,0 +1,1015 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["pyserial", "numpy", "pillow"]
+# ///
+"""CYDamp-Bridge: macht den CYD zur Winamp-Fernbedienung fuer Spotify (oder jeden MPRIS-Player).
+
+Start:  uv run tools/spotify_bridge.py [--port /dev/ttyUSB0] [--player spotify,%any]
+Braucht: playerctl, parec (pipewire-pulse) fuers Spektrum.
+"""
+import argparse
+import io
+import json
+import os
+import socket
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+
+import numpy as np
+import serial
+from PIL import Image, ImageOps
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import screenshot  # noqa: E402  (PNG-Erzeugung + Anfrage-Datei, gleiches Verzeichnis)
+import spotify_api  # noqa: E402  (Spotify Web API: Wiedergabe auf anderen Geraeten, z.B. Echo)
+
+API_PLAYER = "spotify-api"  # Pseudo-Player in der Liste fuer Spotify Connect (anderes Geraet)
+
+FIELDS = [
+    "{{status}}",
+    "{{artist}}",
+    "{{title}}",
+    "{{position}}",
+    "{{mpris:length}}",
+    "{{volume}}",
+    "{{shuffle}}",
+    "{{loop}}",
+    # Zusatzinfos fuer die Now-Playing-Ansicht
+    "{{mpris:artUrl}}",
+    "{{xesam:album}}",
+    "{{xesam:albumArtist}}",
+    "{{xesam:trackNumber}}",
+    "{{xesam:genre}}",
+]
+NFIELDS = len(FIELDS)
+SEP, END = "\x1f", "\x1e"  # Feld- und Satzende (Titel koennen Tabs und Zeilenumbrueche enthalten)
+PC_FMT = SEP.join(["{{playerInstance}}"] + FIELDS) + END
+BAUD = 460800
+COVER = 112  # Pixel, muss zu COVER_W/COVER_H in der Firmware passen
+STATUS_DE = dict(Playing="spielt", Paused="pausiert", Stopped="gestoppt")
+BARS = 25
+VIS_H = 18
+RATE = 44100
+WAVE_PTS = 50  # Oszilloskop: Punkte pro Bild (CYD zeichnet sie 2 px breit)
+WAVE_STEP = 8  # Samples pro Punkt -> 400 Samples = ~9 ms
+FS_PTS, FS_STEP, FS_BARS, FS_MAX = 160, 4, 32, 62  # Vollbild-Visualisierung (F-Zeile)
+FFT_N = 2048
+
+# Einstellungen der Bridge (setzt die Companion-App, tools/cydamp_tray.py); gelten sofort, ohne Neustart
+CONFIG_FILE = os.path.join(spotify_api.CONF_DIR, "config.json")
+CONFIG_DEFAULTS = dict(player="spotify,%any", weather_loc="", lyrics=True, spotify_api=True)
+CTL_SOCK = os.path.join(screenshot.REQ_DIR, "ctl.sock")  # Steuer-Socket fuer die App (eine JSON-Zeile hin, eine zurueck)
+CFG_POLL_S = 5  # so oft die Einstellungen des CYD abfragen (er kann sie auch per Touch aendern)
+
+
+def load_config():
+    cfg = dict(CONFIG_DEFAULTS)
+    try:
+        with open(CONFIG_FILE) as f:
+            cfg.update((k, v) for k, v in json.load(f).items() if k in CONFIG_DEFAULTS)
+    except (OSError, ValueError):
+        pass
+    return cfg
+
+
+def save_config(cfg):
+    os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
+    tmp = CONFIG_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(cfg, f, indent=1)
+    os.replace(tmp, CONFIG_FILE)
+
+
+class PlayerWatch:
+    """Zustand aller MPRIS-Player, ohne jede halbe Sekunde playerctl zu starten: ein dauerhaft laufendes
+    "playerctl --follow" meldet Aenderungen (Status, Titel, Spulen; beim zuletzt aktiven Player jede Sekunde
+    die Position). Den Startzustand meldet es aber nur fuer einen Player und verschwundene Player im
+    Hintergrund gar nicht - darum alle LIST_S Sekunden "playerctl -l", neue Player und den gesteuerten
+    fragt es dann einmal frisch ab."""
+
+    LIST_S = 5
+
+    def __init__(self, on_change):
+        self.on_change = on_change  # bei echten Aenderungen (nicht beim Weiterzaehlen der Position)
+        self.names = []  # Reihenfolge wie "playerctl -l"
+        self.data = dict()  # Instanz -> (Felder, Zeitpunkt)
+        self.lock = threading.Lock()
+        self.list_at = 0.0
+        self.proc = None
+
+    def store(self, rec, t):
+        f = rec.replace("\n", " ").split(SEP)
+        if len(f) != NFIELDS + 1 or not f[0]:
+            return
+        inst, f = f[0], f[1:]
+        with self.lock:
+            old = self.data.get(inst)
+            self.data[inst] = (f, t)
+            if inst not in self.names:
+                self.names.append(inst)
+        if old is None or old[0][:3] != f[:3] or old[0][4:] != f[4:]:
+            self.on_change()
+
+    def follow(self, alive):
+        while alive():
+            try:
+                self.proc = subprocess.Popen(
+                    ["playerctl", "-a", "--follow", "metadata", "--format", PC_FMT],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
+                )
+            except OSError as e:
+                print("playerctl --follow:", e, file=sys.stderr)
+                return
+            rec = ""
+            for line in self.proc.stdout:
+                if line == "\n" and not rec:
+                    self.list_at = 0.0  # zuletzt aktiver Player beendet: Liste gleich neu holen
+                    continue
+                rec += line
+                if rec.endswith(END + "\n"):
+                    self.store(rec[:-2], time.time())
+                    rec = ""
+            self.proc.wait()
+            if alive():
+                time.sleep(1)  # playerctl beendet (z.B. D-Bus neu gestartet): neu starten
+
+    def fetch(self, inst):
+        """Einen Player einmal frisch abfragen (Startzustand, neuer Player, Abgleich der Position)."""
+        try:
+            r = subprocess.run(["playerctl", "-p", inst, "metadata", "--format", PC_FMT], capture_output=True,
+                               text=True, encoding="utf-8", errors="replace", timeout=2)
+        except subprocess.TimeoutExpired:
+            return
+        out = r.stdout.rstrip("\n")
+        if r.returncode == 0 and out.endswith(END):
+            self.store(out[:-1], time.time())
+
+    def refresh(self, current):
+        try:
+            r = subprocess.run(["playerctl", "-l"], capture_output=True, text=True, timeout=2)
+        except subprocess.TimeoutExpired:
+            return
+        names = r.stdout.split() if r.returncode == 0 else []
+        with self.lock:
+            self.names = names
+            for k in [k for k in self.data if k not in names]:
+                del self.data[k]
+            todo = [p for p in names if p not in self.data]
+        if current in names and current not in todo:
+            todo.append(current)  # Position abgleichen (beim Folgen rechnet playerctl sie nur hoch)
+        for p in todo:
+            self.fetch(p)
+        self.list_at = time.time()
+
+    def snapshot(self):
+        with self.lock:
+            return list(self.names), dict(self.data)
+
+    @staticmethod
+    def fields_now(entry, now):
+        """Felder eines Players mit hochgerechneter Position (gemeldet wird sie nur ab und zu)."""
+        f, t = entry
+        f = list(f)
+        if f[0] == "Playing" and f[3].strip().isdigit():
+            pos = int(f[3]) + int((now - t) * 1e6)
+            if f[4].strip().isdigit() and int(f[4]) > 0:
+                pos = min(pos, int(f[4]))
+            f[3] = str(pos)
+        return f
+
+    def stop(self):
+        if self.proc:
+            self.proc.kill()
+
+
+class Bridge:
+    def __init__(self, port, config, use_api=True):
+        self.config = config
+        self.port = port
+        self.player = config["player"]  # Startwunsch, z.B. "spotify,%any"
+        self.cyd_cfg, self.cyd_cfg_at, self.cfg_ask_at = dict(), 0.0, 0.0  # Einstellungen des CYD (Antwort auf "Q")
+        self.cfg_poll = CFG_POLL_S  # die Simulation der App fragt oefter (Standby, Ansichten wechseln am CYD)
+        self.mirror = dict()  # zuletzt an den CYD Geschicktes (siehe mirror_line)
+        self.weather_wake = threading.Event()
+        self.weather_text = ""
+        self.chosen = None  # am CYD ausgewaehlter Player (Instanzname)
+        self.current = None  # tatsaechlich gesteuerter Player
+        self.players = []
+        self.vol, self.bal = -1, 0
+        self.fs_at = 0.0  # zuletzt "!fs" vom CYD (Vollbild-Visualisierung aktiv)
+        self.np = ("", "", "", 0, 0.0, "Stopped", 0.0)  # artist, title, album, Laenge, Position, Status, Zeitpunkt
+        self.lyrics = []  # [(Sekunde, Zeile)] des aktuellen Titels
+        self.lyrics_cache = dict()
+        self.weather_line = b""
+        self.api = spotify_api.SpotifyAPI()
+        if not use_api or not config["spotify_api"]:
+            self.api.ok = False
+            print("Spotify Web API: abgeschaltet")
+        else:
+            print("Spotify Web API:", "angemeldet" if self.api.ok else "nicht angemeldet (optional, --spotify-login)")
+        self.weather_loc = config["weather_loc"]
+        self.last_art = None  # zuletzt gesendetes Cover
+        self.art_fails = 0
+        self.scr_path = None  # laufender Screenshot: Zieldatei
+        self.scr_need = 0
+        self.scr_started = 0.0
+        self.lock = threading.Lock()
+        self.poke = threading.Event()
+        self.alive = True
+        self.watch = PlayerWatch(self.poke.set)  # neue Titel/Status sofort zum CYD
+        self.vol_dirty, self.vol_at, self.vol_proc = True, 0.0, None
+        self.ser = serial.Serial()
+        self.ser.port, self.ser.baudrate, self.ser.timeout = port, BAUD, 0.2
+        self.ser.write_timeout = 3  # ein Cover (~25 KB) braucht ~0,6 s
+        self.ser.dtr = False  # CYD nicht resetten
+        self.ser.rts = False
+        self.ser.open()
+        time.sleep(2)  # CYD startet beim Oeffnen neu
+        self.ser.reset_input_buffer()
+
+    # ---------- Serial ----------
+    def send(self, data: bytes, force=False):
+        # waehrend der CYD einen Screenshot schickt, liest er nichts - sonst laeuft sein Puffer ueber
+        if (self.scr_path and not force) or not self.alive:
+            return
+        self.mirror_line(data)
+        with self.lock:
+            try:
+                self.ser.write(data)
+            except serial.SerialTimeoutException:
+                pass  # CYD haengt kurz (z.B. Neustart) - Daten verwerfen
+            except serial.SerialException as e:
+                print("Serial-Fehler:", e, file=sys.stderr)
+                self.alive = False
+
+    def mirror_line(self, data):
+        """Merkt sich, was der CYD bekommt, fuer die Bildschirm-Simulation der App (gleiche Daten wie der CYD)."""
+        m, k = self.mirror, data[:2]
+        if k == b"V ":
+            m["v"] = (data[2:2 + BARS], data[3 + BARS:3 + BARS + WAVE_PTS], time.time())
+            return
+        if k == b"C ":
+            head, _, px = data.partition(b"\n")
+            m["cover"] = px if len(px) == COVER * COVER * 2 else None
+            m["cover_ver"] = m.get("cover_ver", 0) + 1
+            return
+        line = data.rstrip(b"\n").decode("cp437", "replace")
+        if k == b"T\t":
+            m["t"], m["t_at"] = line.split("\t")[1:], time.time()
+        elif k == b"I\t":
+            m["i"] = line.split("\t")[1:]
+        elif k == b"P\t":
+            f = line.split("\t")
+            m["p"] = (int(f[1]) if f[1].lstrip("-").isdigit() else -1, [f[j:j + 3] for j in range(2, len(f) - 2, 3)])
+        elif line == "L" or k == b"L\t":
+            m["l"] = (line.split("\t") + ["", "", ""])[1:4] if k == b"L\t" else None
+        elif k == b"E\t":
+            m["e"] = line.split("\t")[1:]
+
+    def reader(self):
+        buf = b""
+        errors = 0
+        while self.alive:
+            try:
+                buf += self.ser.read(256)
+                errors = 0
+            except serial.SerialException as e:
+                # kurzzeitig beim Reset des CYD nach dem Oeffnen - einfach weiterlesen
+                errors += 1
+                if errors > 50:
+                    print("Serial-Fehler:", e, file=sys.stderr)
+                    self.alive = False
+                    return
+                time.sleep(0.1)
+                continue
+            while True:
+                if self.scr_need:  # Rohdaten des Screenshots
+                    if len(buf) < self.scr_need:
+                        break
+                    data, buf = buf[: self.scr_need], buf[self.scr_need :]
+                    self.scr_need = 0
+                    self.finish_screenshot(data)
+                    continue
+                if b"\n" not in buf:
+                    break
+                line, buf = buf.split(b"\n", 1)
+                line = line.strip().decode("ascii", "replace")
+                if line == "SCR" and self.scr_path:
+                    self.scr_need = screenshot.W * screenshot.H * 2
+                elif line.startswith("!"):
+                    self.command(line[1:])
+                elif line.startswith("#cfg\t"):
+                    self.cyd_cfg = dict(kv.split("=", 1) for kv in line.split("\t")[1:] if "=" in kv)
+                    self.cyd_cfg_at = time.time()
+                elif line.startswith("#"):
+                    print("CYD:", line[1:])  # Diagnose (z.B. Antwort auf "X")
+            if self.scr_path and time.time() - self.scr_started > 10:
+                print("Screenshot abgebrochen (Zeitlimit)", file=sys.stderr)
+                self.scr_need = 0
+                self.end_screenshot()
+
+    # ---------- Screenshot (Anfrage per Datei von tools/screenshot.py) ----------
+    def check_screenshot_request(self):
+        if self.scr_path or not os.path.exists(screenshot.REQ_FILE):
+            return
+        with open(screenshot.REQ_FILE) as f:
+            path = f.read().strip()
+        if not path:
+            self.end_screenshot()
+            return
+        self.scr_path = path
+        self.scr_started = time.time()
+        print("Screenshot ->", path)
+        self.send(b"S\n", force=True)
+
+    def check_command_request(self):
+        if self.scr_path or not os.path.exists(screenshot.CMD_FILE):
+            return
+        # erst lesen und loeschen, dann senden: eine kaputte Datei darf die Bridge nicht dauerhaft lahmlegen.
+        # Bytes unveraendert weiterreichen (der CYD erwartet CP437, z.B. fuer Umlaute in Testzeilen)
+        try:
+            with open(screenshot.CMD_FILE, "rb") as f:
+                data = f.read()
+        finally:
+            os.remove(screenshot.CMD_FILE)
+        for l in data.split(b"\n"):
+            l = l.strip(b"\r")
+            if l.strip():
+                print("Befehl ->", l.decode("cp437"))
+                self.send(l + b"\n", force=True)
+
+    def finish_screenshot(self, data):
+        try:
+            screenshot.to_png(data, self.scr_path)
+        except OSError as e:
+            print("Screenshot-Fehler:", e, file=sys.stderr)
+        self.end_screenshot()
+
+    def end_screenshot(self):
+        self.scr_path = None
+        try:
+            os.remove(screenshot.REQ_FILE)
+        except FileNotFoundError:
+            pass
+        self.poke.set()  # sofort wieder Status schicken
+
+    # ---------- playerctl ----------
+    def pc(self, *args, player=None):
+        try:
+            r = subprocess.run(
+                ["playerctl", "-p", player or self.current or self.player, *args],
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            return r.stdout.strip() if r.returncode == 0 else None
+        except subprocess.TimeoutExpired:
+            return None
+
+    def command(self, cmd):
+        if cmd == "fs":
+            self.fs_at = time.time()  # CYD zeigt Vollbild-Visualisierung (meldet sich jede Sekunde)
+            return
+        print("CYD ->", cmd)
+        parts = cmd.split(" ", 1)
+        name, arg = parts[0], parts[1] if len(parts) > 1 else ""
+        simple = dict(play="play", playpause="play-pause", stop="pause", next="next", prev="previous")
+        if self.current == API_PLAYER and self.api_command(name, arg):
+            self.poke.set()
+            return
+        if name in simple:
+            self.pc(simple[name])
+        elif name == "seek":
+            self.pc("position", "%.1f" % float(arg))
+        elif name == "vol":
+            self.sink_set(int(arg), self.bal)
+        elif name == "bal":
+            self.sink_set(self.vol if self.vol >= 0 else 50, int(arg))
+        elif name == "cover":
+            self.last_art = None  # CYD will das Cover (neu) haben
+        elif name == "player":
+            i = int(arg)
+            if 0 <= i < len(self.players):
+                self.chosen = self.current = self.players[i]
+                print("Steuere jetzt:", self.friendly(self.current))
+        elif name == "shuffle" and arg in ("On", "Off"):
+            self.pc("shuffle", arg)
+        elif name == "loop" and arg in ("None", "Playlist", "Track"):
+            self.pc("loop", arg)
+        self.poke.set()
+
+    # ---------- Spotify Web API (anderes Geraet) ----------
+    def api_info(self):
+        """Wiedergabe laut Spotify, aber nur wenn sie NICHT im Browser dieses PCs laeuft (das kann MPRIS besser)."""
+        st = self.api.fresh_state() if self.api.ok else None
+        item = (st or dict()).get("item")
+        dev = (st or dict()).get("device") or dict()
+        if not item or (dev.get("name") or "").startswith("Web Player"):
+            return None
+        playing = bool(st.get("is_playing"))
+        prog = (st.get("progress_ms") or 0) / 1000 + (time.time() - self.api.state_at if playing else 0)
+        if item.get("type") == "episode":
+            show = item.get("show") or dict()
+            artist, album, imgs = show.get("publisher") or show.get("name") or "", show.get("name") or "", item.get("images") or []
+            album_artist, track_no = "", ""
+        else:
+            alb = item.get("album") or dict()
+            artist = ", ".join(a.get("name", "") for a in item.get("artists") or [])
+            album, imgs = alb.get("name") or "", alb.get("images") or []
+            album_artist = ", ".join(a.get("name", "") for a in alb.get("artists") or [])
+            track_no = str(item.get("track_number") or "")
+        # kleinstes Bild, das noch gross genug ist (Spotify liefert 640/300/64)
+        big = [i for i in imgs if (i.get("width") or 0) >= COVER]
+        art = (min(big, key=lambda i: i["width"]) if big else (imgs[0] if imgs else dict())).get("url", "")
+        secs = (item.get("duration_ms") or 0) / 1000
+        return dict(
+            status="Playing" if playing else "Paused", artist=artist, title=item.get("name") or "", album=album,
+            album_artist=album_artist, track_no=track_no, art=art, secs=secs, pos=min(prog, secs or prog),
+            shuffle="true" if st.get("shuffle_state") else "false",
+            loop=dict(off="None", context="Playlist", track="Track").get(st.get("repeat_state"), "None"),
+            vol=dev.get("volume_percent"), device=dev.get("name") or "Spotify",
+        )
+
+    def api_command(self, name, arg):
+        a, st = self.api, self.api.state or dict()
+        playing = bool(st.get("is_playing"))
+        if name == "playpause":
+            name = "stop" if playing else "play"
+        if name == "play":
+            a.play()
+            st["is_playing"] = True  # sofort anzeigen, Spotify bestaetigt beim naechsten Abfragen
+        elif name == "stop":
+            a.pause()
+            st["is_playing"] = False
+        elif name == "next":
+            a.next()
+        elif name == "prev":
+            a.prev()
+        elif name == "seek":
+            a.seek(float(arg))
+            st["progress_ms"], a.state_at = int(float(arg) * 1000), time.time()
+        elif name == "vol":
+            a.volume(int(arg))
+            if st.get("device"):
+                st["device"]["volume_percent"] = int(arg)
+        elif name == "shuffle":
+            a.shuffle(arg == "On")
+        elif name == "loop":
+            a.repeat(dict(None_="off", Playlist="context", Track="track").get(arg if arg != "None" else "None_", "off"))
+        else:
+            return False  # bal, cover, player: wie bisher
+        return True
+
+    # ---------- Cover ----------
+    @staticmethod
+    def load_cover(url):
+        """Cover laden, auf COVER x COVER zuschneiden, als RGB565 (big endian) zurueckgeben.
+        Big endian, weil TFT_eSPI.pushImage die Bytes in Speicher-Reihenfolge ans Display schickt."""
+        if url.startswith("file://"):
+            data = open(urllib.parse.unquote(url[7:]), "rb").read()
+        elif url.startswith("http"):
+            url = url.replace("https://open.spotify.com/image/", "https://i.scdn.co/image/")
+            data = urllib.request.urlopen(url, timeout=3).read()
+        else:
+            raise ValueError("unbekannte Cover-Adresse: " + url[:40])
+        img = ImageOps.fit(Image.open(io.BytesIO(data)).convert("RGB"), (COVER, COVER), Image.LANCZOS)
+        a = np.asarray(img, dtype=np.uint16)
+        rgb = ((a[..., 0] >> 3) << 11) | ((a[..., 1] >> 2) << 5) | (a[..., 2] >> 3)
+        return rgb.astype(">u2").tobytes()
+
+    def update_cover(self, url):
+        if url == self.last_art:
+            return
+        if not url:
+            self.send(b"C 0 0 0\n")
+            self.last_art = url
+            return
+        try:
+            px = self.load_cover(url)
+        except Exception as e:  # z.B. Datei noch nicht geschrieben - beim naechsten Mal nochmal
+            self.art_fails += 1
+            if self.art_fails >= 4:
+                print("Cover-Fehler:", e, file=sys.stderr)
+                self.send(b"C 0 0 0\n")
+                self.last_art = url
+                self.art_fails = 0
+            return
+        self.art_fails = 0
+        self.send(b"C %d %d %d\n" % (COVER, COVER, len(px)) + px)
+        self.last_art = url
+
+    # ---------- Systemlautstaerke (PipeWire/Pulse) ----------
+    def volume_watch(self):
+        """Merkt Aenderungen der Systemlautstaerke (statt pactl jede halbe Sekunde zu fragen)."""
+        while self.alive:
+            try:
+                self.vol_proc = subprocess.Popen(["pactl", "subscribe"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                                 text=True, env=dict(os.environ, LC_ALL="C"))  # Meldungen unuebersetzt
+            except OSError as e:
+                print("pactl subscribe:", e, file=sys.stderr)
+                return
+            for line in self.vol_proc.stdout:
+                # "Event 'change' on sink #56" (Lautstaerke) bzw. "... on server #..." (andere Standard-Ausgabe)
+                if " on sink #" in line or " on server #" in line:
+                    self.vol_dirty = True
+            self.vol_proc.wait()
+            if self.alive:
+                time.sleep(2)
+
+    def sink_get(self):
+        self.vol_dirty, self.vol_at = False, time.time()
+        try:
+            out = subprocess.run(
+                ["pactl", "get-sink-volume", "@DEFAULT_SINK@"], capture_output=True, text=True, timeout=2
+            ).stdout
+        except subprocess.TimeoutExpired:
+            return
+        pct = [int(p) for p in re.findall(r"(\d+)%", out.split("\n")[0])]
+        if not pct:
+            return
+        left, right = (pct[0], pct[1]) if len(pct) >= 2 else (pct[0], pct[0])
+        v = max(left, right)
+        self.vol = min(v, 100)
+        self.bal = 0 if v == 0 else round((right - left) / v * 100)
+
+    def sink_set(self, vol, bal):
+        vol = max(0, min(100, vol))
+        bal = max(-100, min(100, bal))
+        left = round(vol * (1 - max(0, bal) / 100))
+        right = round(vol * (1 - max(0, -bal) / 100))
+        subprocess.run(["pactl", "set-sink-volume", "@DEFAULT_SINK@", "%d%%" % left, "%d%%" % right], timeout=2)
+        self.vol, self.bal = vol, bal
+
+    # ---------- Player-Liste ----------
+    @staticmethod
+    def friendly(inst):
+        if inst == API_PLAYER:
+            return "Spotify"
+        base = inst.split(".")[0]
+        names = dict(spotify="Spotify", firefox="Firefox", chromium="Chromium", chrome="Chrome", vlc="VLC", mpv="mpv")
+        return names.get(base, base[:1].upper() + base[1:])
+
+    def pick_current(self, infos):
+        """Ausgewaehlter Player, sonst Startwunsch (z.B. spotify), sonst der spielende, sonst der erste."""
+        if self.chosen in self.players:
+            return self.chosen
+        for want in self.player.split(","):
+            if want == "%any":
+                break
+            for p in self.players:
+                if p.split(".")[0] == want:
+                    return p
+        for p in self.players:
+            if infos.get(p, ("",))[0] == "Playing":
+                return p
+        return self.players[0] if self.players else None
+
+    @staticmethod
+    def clean(s, n=70):
+        s = "".join(" " if ord(c) < 32 else c for c in s).strip()[:n]
+        return s
+
+    def status_loop(self):
+        last_hello = 0
+        last_clock = 0
+        last_print = None
+        while self.alive:
+            now = time.time()
+            if now - last_hello > 1:
+                self.send(b"H\n")
+                # Uhrzeit fuer den Standby-Bildschirm: Unix-Zeit und Abstand der Ortszeit zu UTC (Sekunden)
+                if now - last_clock >= 30:
+                    self.send(b"Z %d %d\n" % (int(now), time.localtime(now).tm_gmtoff))
+                    if self.weather_line:
+                        self.send(self.weather_line)  # auch nach einem Neustart des CYD bald wieder da
+                    last_clock = now
+                last_hello = now
+            # alle Player (fuer die Liste am CYD): Zustand meldet "playerctl --follow", Liste alle paar Sekunden frisch
+            if now - self.watch.list_at > PlayerWatch.LIST_S:
+                self.watch.refresh(self.current)
+            names, data = self.watch.snapshot()
+            self.players = names
+            infos = dict((p, list(data[p][0][:3]) if p in data else ["Stopped", "", ""]) for p in names)
+            api = self.api_info()
+            if api:
+                # vorne einreihen: steuert man im Browser ein anderes Geraet, meldet Firefox nur "pausiert"
+                self.players.insert(0, API_PLAYER)
+                infos[API_PLAYER] = [api["status"], api["artist"], api["title"]]
+            self.current = self.pick_current(infos)
+            rows = []
+            for p in self.players:
+                st, artist, title = infos[p]
+                track = " - ".join(x for x in (self.clean(artist, 40), self.clean(title, 50)) if x)
+                rows += [self.friendly(p), dict(Playing="P", Paused="A").get(st, "S"), track]
+            active = self.players.index(self.current) if self.current in self.players else -1
+            self.send(("P\t%d\t" % active + "\t".join(rows) + "\n").encode("cp437", "replace"))
+            if self.vol_dirty or now - self.vol_at > 10:  # sonst nur Sicherheitsabfrage alle 10 s
+                self.sink_get()
+
+            f = None
+            if self.current == API_PLAYER and api:
+                f = [api["status"], api["artist"], api["title"], str(int(api["pos"] * 1e6)),
+                     str(int(api["secs"] * 1e6)), "", api["shuffle"], api["loop"], api["art"],
+                     api["album"], api["album_artist"], api["track_no"], ""]
+            elif self.current in data:
+                f = PlayerWatch.fields_now(data[self.current], now)
+            if f is None:
+                fields = ["Stopped", "", "Kein Player gefunden", "0", "0", "-1", "", ""]
+                info = ["Titel", "Kein Player gefunden", "Interpret", ""]
+                art = ""
+            else:
+                status, artist, title, pos, length, vol, shuf, loop = f[:8]
+                art, album, album_artist, track_no, genre = f[8:]
+                to_s = lambda v: "%.1f" % (int(v) / 1e6) if v.strip().isdigit() else "0"
+                shuf_i = "1" if shuf.lower() == "true" else "0" if shuf.lower() == "false" else ""
+                fields = [status, self.clean(artist), self.clean(title), to_s(pos), to_s(length), "", shuf_i, loop]
+                secs = int(length) // 1_000_000 if length.strip().isdigit() else 0
+                info = ["Titel", self.clean(title, 90), "Interpret", self.clean(artist, 90)]
+                info += ["Album", self.clean(album, 90)]
+                if album_artist and album_artist != artist:
+                    info += ["Album-Int.", self.clean(album_artist, 60)]
+                info += ["Nr.", self.clean(track_no, 8), "Genre", self.clean(genre, 40)]
+                info += ["Laenge", "%d:%02d" % (secs // 60, secs % 60) if secs else ""]
+                pname = api["device"] if self.current == API_PLAYER and api else self.friendly(self.current)
+                info += ["Player", "%s (%s)" % (pname, STATUS_DE.get(status, status))]
+                pos_s = int(pos) / 1e6 if pos.strip().isdigit() else 0.0
+                self.np = (artist.strip(), title.strip(), album.strip(), secs, pos_s, status, time.time())
+            self.send(("I\t" + "\t".join(info) + "\n").encode("cp437", "replace"))
+            self.update_cover(art)
+            # Lautstaerke + Balance = System (Standard-Ausgabe), nicht der Player
+            if self.current == API_PLAYER and api and api["vol"] is not None:
+                fields[5] = str(api["vol"])  # Lautstaerke des Geraets (z.B. Echo), keine Balance
+                fields = fields[:8] + ["0"]
+            else:
+                fields[5] = str(self.vol)
+                fields = fields[:8] + [str(self.bal)]
+            line = "T\t" + "\t".join(fields) + "\n"
+            self.send(line.encode("cp437", "replace"))
+            show = (fields[0], fields[1], fields[2])
+            if show != last_print:
+                print("Player:", " | ".join(show))
+                last_print = show
+            if now - self.cfg_ask_at > self.cfg_poll:
+                self.send(b"Q\n")
+                self.cfg_ask_at = now
+            self.check_command_request()
+            self.check_screenshot_request()
+            self.poke.wait(0.5)
+            self.poke.clear()
+
+    # ---------- Spektrum aus PipeWire ----------
+    def vis_loop(self):
+        if not shutil.which("parec"):
+            print("parec fehlt - kein Spektrum", file=sys.stderr)
+            return
+        cmd = [
+            "parec",
+            "-d",
+            "@DEFAULT_MONITOR@",
+            "--raw",
+            "--format=s16le",
+            "--channels=1",
+            "--rate=%d" % RATE,
+            "--latency-msec=20",
+        ]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        win = np.hanning(FFT_N)
+        freqs = np.fft.rfftfreq(FFT_N, 1 / RATE)
+
+        def bands(edges):
+            # FFT-Bins je Band als Matrix, aufgefuellt mit dem ersten Bin des Bandes: so liefert
+            # mag[idx].max(axis=1) alle Bandmaxima in einem numpy-Aufruf statt in einer Python-Schleife
+            ix = [np.where((freqs >= edges[i]) & (freqs < edges[i + 1]))[0] for i in range(len(edges) - 1)]
+            ix = [x if len(x) else np.array([np.argmin(abs(freqs - edges[i]))]) for i, x in enumerate(ix)]
+            n = max(len(x) for x in ix)
+            return np.array([np.concatenate([x, np.full(n - len(x), x[0])]) for x in ix])
+
+        idx = bands(np.geomspace(50, 16000, BARS + 1))
+        ring = np.zeros(FFT_N, dtype=np.float32)
+        chunk = RATE // 30  # ~30 Bilder/s
+        norm = FFT_N / 4 * 32768
+        tilt = np.linspace(0, 12, BARS)  # Hoehen anheben, wie Winamp
+        fs_idx = bands(np.geomspace(40, 16000, FS_BARS + 1))
+        fs_tilt = np.linspace(0, 12, FS_BARS)
+        digits = lambda a: (np.asarray(a) + 48).astype(np.uint8).tobytes()  # Werte als Zeichen '0' + Wert
+        try:
+            while self.alive:
+                raw = proc.stdout.read(chunk * 2)
+                if not raw:
+                    break
+                s = np.frombuffer(raw, dtype="<i2").astype(np.float32)
+                ring = np.concatenate([ring[len(s):], s])
+                mag = np.abs(np.fft.rfft(ring * win)) / norm
+                db = 20 * np.log10(mag[idx].max(axis=1) + 1e-7) + tilt
+                h = np.clip((db + 60) / 60 * VIS_H, 0, VIS_H).astype(int)
+                wave = self.oscilloscope(ring)
+                self.send(b"V " + digits(h) + b" " + digits(wave) + b"\n")
+                if time.time() - self.fs_at < 3:
+                    # Vollbild-Visualisierung: feinere Wellenform und mehr Baender (Werte 0..62)
+                    w = self.oscilloscope(ring, FS_PTS, FS_STEP, FS_MAX)
+                    db = 20 * np.log10(mag[fs_idx].max(axis=1) + 1e-7) + fs_tilt
+                    b = np.clip((db + 60) / 60 * FS_MAX, 0, FS_MAX).astype(int)
+                    self.send(b"F " + digits(w) + b" " + digits(b) + b"\n")
+        finally:
+            proc.kill()
+
+    @staticmethod
+    def oscilloscope(ring, pts=WAVE_PTS, step=WAVE_STEP, top=VIS_H - 1):
+        """pts Punkte (0..top) der juengsten Wellenform, ab einem steigenden Nulldurchgang,
+        damit das Bild steht statt zu wackeln."""
+        span = pts * step
+        seg = ring[-(span + RATE // 100):]  # 10 ms Spielraum fuer die Triggersuche
+        search = seg[: len(seg) - span]
+        cross = np.where((search[:-1] < 0) & (search[1:] >= 0))[0]
+        start = int(cross[-1]) + 1 if len(cross) else len(search)
+        w = seg[start:start + span].reshape(pts, step).mean(axis=1) / 32768
+        y = top / 2 - np.clip(w * 1.6, -1, 1) * top / 2
+        return np.round(y).astype(int)
+
+    # ---------- Songtexte (lrclib.net, zeitgestempelt) ----------
+    @staticmethod
+    def http_json(url):
+        import json
+
+        req = urllib.request.Request(url, headers={"User-Agent": "CYDamp-Bridge/1.0 (CYD Winamp-Fernbedienung)"})
+        try:
+            with urllib.request.urlopen(req, timeout=8) as r:
+                return json.load(r)
+        except Exception:
+            return None
+
+    @staticmethod
+    def parse_lrc(text):
+        out = []
+        for line in (text or "").splitlines():
+            stamps = re.findall(r"\[(\d+):(\d+(?:\.\d+)?)\]", line)
+            words = re.sub(r"\[[^\]]*\]", "", line).strip()
+            for m, s in stamps:
+                out.append((int(m) * 60 + float(s), words))
+        return sorted(out)
+
+    def fetch_lyrics(self, artist, title, album, secs):
+        key = (artist.lower(), title.lower())
+        if key in self.lyrics_cache:
+            return self.lyrics_cache[key]
+        q = dict(artist_name=artist, track_name=title)
+        if album:
+            q["album_name"] = album
+        if secs:
+            q["duration"] = str(secs)
+        d = self.http_json("https://lrclib.net/api/get?" + urllib.parse.urlencode(q))
+        synced = d.get("syncedLyrics") if isinstance(d, dict) else None
+        if not synced:
+            # ungenauer Treffer ueber die Suche (z.B. anderes Album oder abweichende Laenge)
+            res = self.http_json("https://lrclib.net/api/search?" + urllib.parse.urlencode(dict(artist_name=artist, track_name=title)))
+            for r in res or []:
+                if r.get("syncedLyrics") and (not secs or abs((r.get("duration") or secs) - secs) < 8):
+                    synced = r["syncedLyrics"]
+                    break
+        lines = self.parse_lrc(synced)
+        self.lyrics_cache[key] = lines
+        print("Songtext:", "%d Zeilen" % len(lines) if lines else "keiner gefunden", "-", artist, "-", title)
+        return lines
+
+    def lyrics_loop(self):
+        """Schickt dem CYD die aktuelle Zeile samt Vor- und Nachzeile, sobald sie wechselt."""
+        track, shown = None, None
+        est, last = 0.0, time.time()  # eigene, gleichmaessig laufende Abspielposition
+        while self.alive:
+            artist, title, album, secs, pos, status, at = self.np
+            t = time.time()
+            if status == "Playing":
+                est += t - last
+            last = t
+            # Firefox meldet nur ganze Sekunden: "77" heisst, die echte Position liegt in [77, 78).
+            # Nur korrigieren, wenn die eigene Uhr diesen Bereich verlaesst, sonst springt der Text zurueck.
+            lo = pos + (t - at if status == "Playing" else 0)
+            if est < lo - 1.5 or est > lo + 2.5:
+                est = lo + 0.5  # Sprung (Vorspulen, neuer Titel)
+            else:
+                est = min(max(est, lo), lo + 1.0)
+            want = self.config["lyrics"]
+            if (artist, title, want) != track:
+                track, shown = (artist, title, want), None
+                self.lyrics = []
+                self.send(b"L\n")  # alten Text weg
+                if title and want:
+                    t = (artist, title, album, secs)
+
+                    def load(t=t):
+                        lines = self.fetch_lyrics(*t)
+                        if (self.np[0], self.np[1]) == (t[0], t[1]):  # Titel inzwischen gewechselt?
+                            self.lyrics = lines
+
+                    threading.Thread(target=load, daemon=True).start()
+            lines = self.lyrics
+            if lines and track[:2] == (self.np[0], self.np[1]):
+                now = est + 0.3  # knapp vorweg wirkt synchroner
+                i = max((k for k, (ts, _) in enumerate(lines) if ts <= now), default=-1)
+                if i != shown:
+                    shown = i
+                    get = lambda k: self.clean(lines[k][1], 90) if 0 <= k < len(lines) else ""
+                    self.send(("L\t%s\t%s\t%s\n" % (get(i - 1), get(i), get(i + 1))).encode("cp437", "replace"))
+            time.sleep(0.1)
+
+    # ---------- Wetter (wttr.in, ohne Account; Ort per IP oder --wetter-ort) ----------
+    def weather_loop(self):
+        while self.alive:
+            loc = urllib.parse.quote(self.weather_loc)
+            d = self.http_json("https://wttr.in/%s?format=j1&lang=de" % loc)
+            try:
+                c = d["current_condition"][0]
+                desc = (c.get("lang_de") or c["weatherDesc"])[0]["value"]
+                day = d["weather"][0]
+                place = d["nearest_area"][0]["areaName"][0]["value"]
+                f = [c["temp_C"], c["weatherCode"], self.clean(desc, 30), day["mintempC"], day["maxtempC"], self.clean(place, 30)]
+                self.weather_line = ("E\t" + "\t".join(f) + "\n").encode("cp437", "replace")
+                self.send(self.weather_line)
+                self.weather_text = "%s, %s °C, %s" % (place, c["temp_C"], desc)
+                print("Wetter: %s, %s Grad, %s" % (place, c["temp_C"], desc))
+                wait = 20 * 60
+            except (TypeError, KeyError, IndexError):
+                print("Wetter: keine Daten", file=sys.stderr)
+                self.weather_text = "keine Daten"
+                wait = 5 * 60
+            self.weather_wake.wait(wait)  # neuer Ort aus der App: sofort neu holen
+            self.weather_wake.clear()
+
+    # ---------- Steuer-Socket fuer die Companion-App ----------
+    def apply_config(self, changes):
+        """Einstellungen der Bridge aendern, speichern und sofort anwenden."""
+        changes = dict((k, v) for k, v in changes.items() if k in CONFIG_DEFAULTS)
+        self.config.update(changes)
+        save_config(self.config)
+        if "player" in changes:
+            self.player, self.chosen = self.config["player"], None
+        if "weather_loc" in changes:
+            self.weather_loc = self.config["weather_loc"]
+            self.weather_wake.set()
+        if "spotify_api" in changes:
+            self.start_api(self.config["spotify_api"])
+        self.poke.set()
+
+    def start_api(self, on):
+        """Spotify Web API (neu) starten, z.B. nach einer Anmeldung aus der App, oder abschalten."""
+        api = spotify_api.SpotifyAPI()
+        if not on:
+            api.ok = False
+        self.api = api
+        print("Spotify Web API:", "angemeldet" if api.ok else "aus" if not on else "nicht angemeldet")
+        if api.ok:  # alte Schleife endet von selbst, weil self.api jetzt ein anderes Objekt ist
+            threading.Thread(target=api.poll_loop, args=(lambda: self.alive and self.api is api,), daemon=True).start()
+
+    def state(self):
+        names, data = self.watch.snapshot()
+        f = PlayerWatch.fields_now(data[self.current], time.time()) if self.current in data else None
+        if self.current == API_PLAYER:
+            a = self.api_info() or dict()
+            track = dict(status=a.get("status", "Stopped"), artist=a.get("artist", ""), title=a.get("title", ""))
+        else:
+            track = dict(status=f[0], artist=f[1].strip(), title=f[2].strip()) if f else dict(status="Stopped", artist="", title="")
+        return dict(
+            connected=self.alive, port=self.port, player=self.friendly(self.current) if self.current else "",
+            players=[self.friendly(p) for p in self.players], track=track, volume=self.vol,
+            cyd=self.cyd_cfg, cyd_age=round(time.time() - self.cyd_cfg_at, 1) if self.cyd_cfg_at else None,
+            config=self.config, api_logged_in=bool(self.api.tok and self.api.tok.get("refresh_token")),
+            api_active=self.api.ok, weather=self.weather_text,
+        )
+
+    def handle_ctl(self, req):
+        op = req.get("op")
+        if op == "state":
+            return self.state()
+        if op == "cyd":  # Zeile an den CYD, danach Einstellungen frisch abfragen
+            line = str(req.get("line", "")).replace("\n", " ").strip()
+            if line:
+                self.send(line.encode("cp437", "replace") + b"\n", force=True)
+                self.cfg_ask_at = time.time() - self.cfg_poll + 0.4
+            return dict(ok=True)
+        if op == "media":
+            cmd = str(req.get("cmd", ""))
+            if cmd in ("play", "playpause", "stop", "next", "prev"):
+                self.command(cmd)
+                return dict(ok=True)
+            return dict(error="unbekannt: " + cmd)
+        if op == "config":
+            self.apply_config(req.get("set") or dict())
+            return dict(ok=True, config=self.config)
+        if op == "screenshot":
+            if self.scr_path:
+                return dict(error="Screenshot laeuft schon")
+            self.scr_path, self.scr_started = str(req.get("path")), time.time()
+            self.send(b"S\n", force=True)
+            return dict(ok=True)
+        return dict(error="unbekannte Anfrage")
+
+    def stop(self):
+        """Von aussen beenden (App: CYD abgezogen, Port fuers Flashen freigeben, Beenden)."""
+        self.alive = False
+        self.poke.set()
+
+    def run(self, ctl=True):
+        """Laeuft, bis der CYD weg ist oder stop() kommt. ctl=False: den Steuer-Socket stellt die App."""
+        reader = threading.Thread(target=self.reader, daemon=True)
+        reader.start()
+        threading.Thread(target=self.watch.follow, args=(lambda: self.alive,), daemon=True).start()
+        threading.Thread(target=self.volume_watch, daemon=True).start()
+        threading.Thread(target=self.vis_loop, daemon=True).start()
+        threading.Thread(target=self.lyrics_loop, daemon=True).start()
+        threading.Thread(target=self.weather_loop, daemon=True).start()
+        if ctl:
+            threading.Thread(target=ctl_server, args=(self.handle_ctl, lambda: self.alive), daemon=True).start()
+        if self.api.ok:
+            api = self.api
+            threading.Thread(target=api.poll_loop, args=(lambda: self.alive and self.api is api,), daemon=True).start()
+        try:
+            self.status_loop()
+        except KeyboardInterrupt:
+            pass
+        finally:  # auch bei einem Fehler alle Nebenlaeufe beenden, sonst laufen sie neben der naechsten Verbindung weiter
+            self.alive = False
+            self.weather_wake.set()
+            self.watch.stop()
+            if self.vol_proc:
+                self.vol_proc.kill()
+            reader.join(2)  # liest mit 0,2 s Zeitlimit: erst fertig lesen lassen, dann den Port schliessen
+            with self.lock:
+                self.ser.close()
+
+
+def ctl_server(handle, alive):
+    """Steuer-Socket: je Verbindung eine JSON-Zeile hin, eine zurueck. Nutzen Bridge (allein) und App."""
+    os.makedirs(os.path.dirname(CTL_SOCK), exist_ok=True)
+    try:
+        os.remove(CTL_SOCK)
+    except FileNotFoundError:
+        pass
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(CTL_SOCK)
+    os.chmod(CTL_SOCK, 0o600)  # nur du
+    mine = os.stat(CTL_SOCK).st_ino
+    srv.listen(4)
+    srv.settimeout(1)
+    while alive():
+        try:
+            conn, _ = srv.accept()
+        except socket.timeout:
+            continue
+        with conn:
+            conn.settimeout(2)
+            try:
+                data = b""
+                while not data.endswith(b"\n"):
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+                resp = handle(json.loads(data or b"{}"))
+            except Exception as e:  # eine kaputte Anfrage darf die Bridge nicht stoppen
+                resp = dict(error=str(e))
+            try:
+                conn.sendall(json.dumps(resp).encode() + b"\n")
+            except OSError:
+                pass
+    srv.close()
+    try:
+        if os.stat(CTL_SOCK).st_ino == mine:  # nur den eigenen Socket wegraeumen, nicht den eines Nachfolgers
+            os.remove(CTL_SOCK)
+    except FileNotFoundError:
+        pass
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--port", default="/dev/ttyUSB0")
+    ap.add_argument("--player", help="playerctl -p Wert (Default aus config.json: spotify, sonst irgendeiner)")
+    ap.add_argument("--wetter-ort", help="Ort fuers Wetter, z.B. Berlin (Default aus config.json, sonst per IP)")
+    ap.add_argument("--spotify-login", metavar="CLIENT_ID",
+                    help="einmalig bei der Spotify Web API anmelden (braucht Premium); zeigt dann auch Wiedergabe auf anderen Geraeten")
+    ap.add_argument("--ohne-spotify-api", action="store_true",
+                    help="Spotify Web API nicht nutzen, auch wenn eine Anmeldung gespeichert ist (nur MPRIS)")
+    a = ap.parse_args()
+    if a.spotify_login:
+        spotify_api.login(a.spotify_login)
+        return
+    if not shutil.which("playerctl"):
+        sys.exit("playerctl fehlt:  sudo pacman -S playerctl")
+    sys.stdout.reconfigure(line_buffering=True)
+    cfg = load_config()
+    if a.player is not None:  # Kommandozeile gilt nur fuer diesen Lauf, config.json bleibt
+        cfg["player"] = a.player
+    if a.wetter_ort is not None:
+        cfg["weather_loc"] = a.wetter_ort
+    print("CYDamp-Bridge auf", a.port, "- Player:", cfg["player"], "(Strg+C beendet)")
+    Bridge(a.port, cfg, use_api=not a.ohne_spotify_api).run()
+
+
+if __name__ == "__main__":
+    main()

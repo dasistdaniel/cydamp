@@ -1,0 +1,4 @@
+# CYDamp: CYD (CH340 USB-Seriell) bekommt /dev/cydamp. Die Bridge laeuft in der CYDamp-App (tools/cydamp_tray.py),
+# die den Port selbst erkennt - kein systemd-Dienst mehr.
+# Hinweis: 1a86:7523 ist der allgemeine CH340-Chip - andere Boards mit CH340 bekommen den Namen auch.
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", SYMLINK+="cydamp"

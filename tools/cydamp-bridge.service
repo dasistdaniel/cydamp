@@ -1,0 +1,10 @@
+[Unit]
+Description=CYDamp Spotify-Bridge (Winamp-Fernbedienung am CYD)
+# laeuft nur, solange der CYD eingesteckt ist
+BindsTo=dev-cydamp.device
+After=dev-cydamp.device
+
+[Service]
+ExecStart=/usr/bin/uv run --script %h/cydamp/tools/spotify_bridge.py --port /dev/cydamp
+Restart=on-failure
+RestartSec=3

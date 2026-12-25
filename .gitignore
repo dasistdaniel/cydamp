@@ -1,0 +1,12 @@
+# Build
+.pio/
+__pycache__/
+*.pyc
+
+# Winamp-Skins: fremdes Urheberrecht ("All rights reserved") - nicht weitergeben.
+# Eigene .wsz nach skins/ legen; der Build erzeugt daraus src/skins_gen.h.
+skins/*.wsz
+src/skins_gen.h
+
+# Screenshots und Vergleichsbilder vom Entwickeln
+/*.png
