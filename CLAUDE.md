@@ -46,10 +46,11 @@ Windows. Überblick für Menschen: `README.md`. Code-Kommentare und Texte sind d
 | Konfig / Log | `~/.config/cydamp`, `~/.cache/cydamp/app.log` | `%APPDATA%\cydamp`, `%LOCALAPPDATA%\cydamp\app.log` |
 | Autostart | `~/.config/autostart/cydamp-tray.desktop` | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` „CYDamp" |
 
-**Stand Windows:** geschrieben unter Linux, nur mit Attrappen getestet (Logik stimmt), noch nie echt gelaufen.
-Wahrscheinlichste Baustellen: Cover lesen (`PlayerWatch.read_stream`: IBuffer → bytes, zwei Wege),
-Enum-/Zeittypen von pywinrt (`_enum`, `_seconds`, `_timestamp`), COM-Initialisierung in Threads (pycaw),
-Loopback-Gerät/Abtastrate. Fehler landen im Log; der Rest der Bridge läuft weiter, wenn ein Teil scheitert.
+**Stand Windows:** unter Windows 11 echt getestet (`windows-test/windows_test.py` für die Einzelteile, dann die App
+mit CYD per USB): Player, Cover, Lautstärke, Spektrum, Liedtext, Wetter, Build (`pio run`) und Simulation laufen.
+Ausgaben ohne Hardware-Lautstärke (HDMI) regelt Windows in Software, der Loopback ist dann leiser –
+`LoopbackSource` rechnet das heraus. Noch nicht unter Windows geprüft: Flashen mit `pio`, WLAN-Betrieb, Autostart.
+Fehler landen im Log; der Rest der Bridge läuft weiter, wenn ein Teil scheitert.
 
 ## Serielles Protokoll (460800 Baud, eine Zeile je Nachricht)
 

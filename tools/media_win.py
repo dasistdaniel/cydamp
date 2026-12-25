@@ -304,7 +304,12 @@ def volume_set(left, right):
 # ---------------- Spektrum: WASAPI-Loopback ----------------
 class LoopbackSource:
     """Mono-Samples (float32, Bereich wie int16) der Standard-Ausgabe. Bei Stille liefert WASAPI-Loopback gar
-    keine Daten - dann gibt read() Nullen, damit die Balken am CYD fallen statt stehen zu bleiben."""
+    keine Daten - dann gibt read() Nullen, damit die Balken am CYD fallen statt stehen zu bleiben.
+    Ausgaben ohne Hardware-Lautstaerke (HDMI, viele USB-Geraete) regelt Windows in Software, und der Loopback
+    liefert das schon leiser geregelte Signal. Das rechnet read() wieder heraus, damit das Spektrum wie unter
+    Linux (parec vom Monitor) nicht von der Lautstaerke abhaengt."""
+
+    GAIN_MAX = 1000.0  # hoechstens +60 dB, sonst wuerde bei fast 0 % nur Rauschen verstaerkt
 
     def __init__(self):
         import pyaudiowpatch as pyaudio
@@ -328,6 +333,19 @@ class LoopbackSource:
                                    input_device_index=dev["index"], frames_per_buffer=self.rate // 100,
                                    stream_callback=cb)
         self.buf = np.zeros(0, dtype=np.float32)
+        self.gain, self.gain_at = 1.0, 0.0
+
+    def update_gain(self):
+        """Verstaerkung = Kehrwert der Software-Lautstaerke; 1, wenn das Geraet selbst regelt."""
+        try:
+            ep = _endpoint()
+            if ep.QueryHardwareSupport() & 1:  # ENDPOINT_HARDWARE_SUPPORT_VOLUME
+                self.gain = 1.0
+            else:
+                self.gain = min(self.GAIN_MAX, 10 ** (-ep.GetMasterVolumeLevel() / 20))
+        except Exception as e:
+            print("Loopback-Verstaerkung:", e, file=sys.stderr)
+            self.gain = 1.0
 
     def read(self, n):
         """n Samples; wartet hoechstens so lange, wie sie dauern wuerden."""
@@ -338,7 +356,10 @@ class LoopbackSource:
             except queue.Empty:
                 self.buf = np.concatenate([self.buf, np.zeros(n - len(self.buf), dtype=np.float32)])
         out, self.buf = self.buf[:n], self.buf[n:]
-        return out
+        if time.time() - self.gain_at > 0.5:  # Lautstaerke kann sich jederzeit aendern
+            self.gain_at = time.time()
+            self.update_gain()
+        return out * self.gain if self.gain != 1.0 else out
 
     def close(self):
         try:
