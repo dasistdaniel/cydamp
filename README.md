@@ -5,6 +5,17 @@ MP3-Player mit Touch-Bedienung, Winamp-Skins und Visualisierung, Ausgabe über d
 oder einen Bluetooth-Lautsprecher. Am PC wird der CYD zusätzlich zur Winamp-Fernbedienung für Spotify bzw.
 jeden MPRIS-Player unter Linux.
 
+| Hauptfenster mit Playlist | Cover-Ansicht |
+|---|---|
+| ![Hauptfenster](docs/hauptfenster.png) | ![Cover-Ansicht](docs/cover-ansicht.png) |
+| **Now Playing mit Liedtext** | **Liedtext groß** |
+| ![Now Playing](docs/now-playing.png) | ![Liedtext](docs/liedtext.png) |
+| **Standby-Uhr mit Wetter** | **Vollbild-Visualisierungen** |
+| ![Standby](docs/standby.png) | ![Vollbild-Effekte](docs/vollbild-effekte.png) |
+
+<sub>Bildschirminhalt 1:1 aus dem Bildspeicher, mit Demo-Daten (Titel, Cover und Liedtext sind erfunden).
+Am Gerät wirken die Farben heller.</sub>
+
 ## Funktionen
 
 - **MP3-Player:** spielt MP3s von der SD-Karte (FAT32, beliebige Unterordner). Ohne SD-Karte laufen eingebaute
