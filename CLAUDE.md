@@ -1,0 +1,77 @@
+# CYDamp – Hinweise für Claude
+
+Winamp-Nachbau für das Cheap Yellow Display (ESP32-2432S028R, ohne PSRAM) plus Companion-App für Linux und
+Windows. Überblick für Menschen: `README.md`. Code-Kommentare und Texte sind deutsch (ASCII-Umschreibungen wie
+„ae" in Kommentaren, echte Umlaute in Oberflächentexten). Antworten an den Nutzer auf Deutsch.
+
+## Arbeitsregeln
+
+- Nur committen/pushen, wenn der Nutzer es sagt. Keine persönlichen Daten ins Repo (Namen, Orte, Pfade,
+  Geräte-/MAC-Adressen, Tokens). Die Spotify-Anmeldung liegt in `spotify_token.json` im Konfig-Ordner – nie
+  ausgeben.
+- Die Wiedergabe des Nutzers nicht stören: zum Testen keine Musik starten, pausieren, spulen oder die
+  Lautstärke ändern, ohne zu fragen. Anzeige-Befehle an den CYD (Ansicht, Skin, Standby) sind in Ordnung;
+  danach den vorherigen Zustand wiederherstellen.
+- Nur Prozesse beenden, die man selbst gestartet hat. Vor dauerhaften Systemänderungen (Dienste, udev,
+  Registry außer dem App-eigenen Autostart) fragen.
+- Winamp-Skins (`skins/*.wsz`) und das daraus erzeugte `src/skins_gen.h` stehen unter fremdem Urheberrecht und
+  bleiben draußen (`.gitignore`). Ohne Skins baut die Firmware mit dem eingebauten Look.
+
+## Aufbau
+
+- `src/main.cpp` – Firmware (PlatformIO, TFT_eSPI, ESP8266Audio, ESP32-A2DP). `btout.h`/`btmenu.h`
+  Bluetooth-Ausgabe und -Menü, `fullvis.h` Vollbild-Visualisierungen.
+- `tools/skin2c.py` – wandelt `.wsz` beim Build in `src/skins_gen.h` (Hook `tools/pio_skins.py`).
+- `tools/spotify_bridge.py` – Bridge PC ↔ CYD (Player, Cover, Spektrum, Liedtext, Wetter). Läuft allein oder in
+  der App.
+- `tools/cydamp_tray.py` – Tray-App (PySide6) mit integrierter Bridge, Einstellungen, Live-Bildschirm.
+  Start: `uv run --script tools/cydamp_tray.py [--show | --sim]`; Abhängigkeiten im PEP-723-Kopf (Windows-Pakete
+  mit `sys_platform`-Bedingung).
+- `tools/cydsim.py` – zeichnet den CYD-Bildschirm in numpy nach (gleiche Koordinaten/Schriften wie die
+  Firmware; Schriften aus `.pio/libdeps/cyd/TFT_eSPI/Fonts`, braucht also einen Build).
+- `tools/cydplat.py` – Ordner und Steuer-Socket für beide Systeme. `tools/media_win.py` – Windows-Backend.
+- `tools/screenshot.py` – echtes Bildschirmfoto vom CYD (über die laufende App oder direkt am Port).
+- `tools/pio_bridge.py` – PlatformIO-Hook: bittet die App vor dem Flashen, den Port freizugeben.
+
+## Linux vs. Windows (Bridge)
+
+| | Linux | Windows (`media_win.py`) |
+|---|---|---|
+| Player/Titel/Steuerung | `playerctl` (`PlayerWatch`) | Media-Sessions/GSMTC über pywinrt (`PlayerWatch`, gleiche Felder) |
+| Lautstärke/Balance | `pactl` | Core Audio (pycaw) |
+| Spektrum | `parec` (`ParecSource`) | WASAPI-Loopback, PyAudioWPatch (`LoopbackSource`) |
+| Steuer-Socket | Unix-Socket `$XDG_RUNTIME_DIR/cydamp/ctl.sock` | TCP 127.0.0.1, Port in `%TEMP%\cydamp\ctl.port` |
+| Konfig / Log | `~/.config/cydamp`, `~/.cache/cydamp/app.log` | `%APPDATA%\cydamp`, `%LOCALAPPDATA%\cydamp\app.log` |
+| Autostart | `~/.config/autostart/cydamp-tray.desktop` | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` „CYDamp" |
+
+**Stand Windows:** geschrieben unter Linux, nur mit Attrappen getestet (Logik stimmt), noch nie echt gelaufen.
+Wahrscheinlichste Baustellen: Cover lesen (`PlayerWatch.read_stream`: IBuffer → bytes, zwei Wege),
+Enum-/Zeittypen von pywinrt (`_enum`, `_seconds`, `_timestamp`), COM-Initialisierung in Threads (pycaw),
+Loopback-Gerät/Abtastrate. Fehler landen im Log; der Rest der Bridge läuft weiter, wenn ein Teil scheitert.
+
+## Serielles Protokoll (460800 Baud, eine Zeile je Nachricht)
+
+PC → CYD: `H` Lebenszeichen · `T\tStatus\tArtist\tTitel\tPos\tLänge\tVol\tShuffle\tLoop\tBal` · `I\tSchlüssel\tWert…`
+(Infos) · `P\tAktiv\tName\tP|A|S\tTitel…` (Playerliste) · `L` bzw. `L\tvorige\taktuelle\tnächste` (Liedtext) ·
+`E\tTemp\tCode\tText\tMin\tMax\tOrt` (Wetter) · `V <25 Balken> <50 Welle>` (Zeichen '0'+Wert) · `F …` (Vollbild-Daten)
+· `C w h n` + n Bytes RGB565 big endian (Cover 112×112) · `Z unix utc-offset` (Uhr) · `S` Screenshot ·
+`Q` Einstellungen abfragen (Antwort `#cfg\tschluessel=wert…`) · `W 0|1` Playlist/Cover · `K n` Skin · `M n` Vis,
+`M 3 [n]` Vollbild · `N 0|1|2` Now-Playing · `Y 1` Standby · `B 0|1|-` Audio-Ausgabe · `X` Diagnose ·
+`U x y` / `U` virtueller Touch (drücken/ziehen, loslassen).
+
+CYD → PC: `!befehl` (play, playpause, stop, next, prev, seek S, vol N, bal N, shuffle On|Off,
+loop None|Playlist|Track, player I, cover, fs) · `#cfg\t…` · `#…` Diagnose · `SCR` + 320×240×2 Bytes Screenshot.
+
+Steuer-Socket der App (eine JSON-Zeile hin/zurück): `state`, `cyd` (`line` an den CYD), `media`, `config`,
+`screenshot`, `simshot` (simuliertes Bild als PNG), `release`/`resume` (Port fürs Flashen), `restart`.
+Aus Python: `cydplat.ctl_request(dict(op="state"))`.
+
+## Testen
+
+- Firmware: `pio run` (Build), `pio run -t upload` (die laufende App gibt den Port automatisch frei).
+- App-Code statisch: `uvx pyflakes tools/*.py`.
+- Simulation gegen das Gerät: `ctl_request(dict(op="simshot", path=...))` und gleich danach
+  `tools/screenshot.py` (friert den CYD ~3,5 s ein), dann pixelweise vergleichen. Erwartet ~1 % Abweichung
+  (Lauftext/Spektrum zeitversetzt).
+- Am Display wirken dunkle Töne viel heller als im Bildspeicher (TN-Panel); der Live-Bildschirm ahmt das per
+  Gamma nach (Rechtsklick → Farben).
