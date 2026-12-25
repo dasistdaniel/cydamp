@@ -902,8 +902,16 @@ class App:
 
 
 def main():
+    if cydplat.IS_WIN:
+        # Eigene App-Kennung: sonst ordnet die Taskleiste die Fenster python.exe zu und zeigt dessen Symbol
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("CYDamp.Tray")
+        except (AttributeError, OSError):
+            pass
     qapp = QApplication(sys.argv)
     qapp.setApplicationName("CYDamp")
+    qapp.setWindowIcon(make_icon(True))
     qapp.setQuitOnLastWindowClosed(False)  # Fenster zu = weiter im Tray
     probe = QLocalSocket()
     probe.connectToServer(INSTANCE)
