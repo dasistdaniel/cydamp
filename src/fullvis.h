@@ -427,11 +427,12 @@ static void fsPush() {
 // ---------- Ein/Aus ----------
 void fsEnter() {
   if (fsActive) return;
+  // groessten Puffer zuerst: mit WLAN ist der Speicher zerstueckelt (groesster freier Block ~50 KB)
+  fsMap = (uint16_t *)malloc(FS_W * FS_H * 2);
   fsCur = (uint8_t *)malloc(FS_W * FS_H);
   fsPrev = (uint8_t *)malloc(FS_W * FS_H);
-  fsMap = (uint16_t *)malloc(FS_W * FS_H * 2);
   if (!fsCur || !fsPrev || !fsMap) {
-    Serial.printf("Vollbild: zu wenig Speicher (frei %u)\n", ESP.getFreeHeap());
+    host.printf("#Vollbild: zu wenig Speicher (frei %u, Block %u)\n", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
     free(fsCur), free(fsPrev), free(fsMap);
     fsCur = fsPrev = nullptr;
     fsMap = nullptr;

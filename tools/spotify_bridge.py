@@ -15,6 +15,8 @@ import json
 import os
 import socket
 import re
+import secrets
+import select
 import shutil
 import subprocess
 import sys
@@ -70,7 +72,8 @@ FFT_N = 2048
 
 # Einstellungen der Bridge (setzt die Companion-App, tools/cydamp_tray.py); gelten sofort, ohne Neustart
 CONFIG_FILE = os.path.join(spotify_api.CONF_DIR, "config.json")
-CONFIG_DEFAULTS = dict(player="spotify,%any", weather_loc="", lyrics=True, spotify_api=True)
+CONFIG_DEFAULTS = dict(player="spotify,%any", weather_loc="", lyrics=True, spotify_api=True, wlan_id="", wlan_key="", wlan_ip="")
+WLAN_TCP, WLAN_UDP = 4210, 4211  # siehe src/netlink.h
 CFG_POLL_S = 5  # so oft die Einstellungen des CYD abfragen (er kann sie auch per Touch aendern)
 
 
@@ -82,6 +85,11 @@ def load_config():
     except (OSError, ValueError):
         pass
     return cfg
+
+
+def public_config(cfg):
+    """Einstellungen fuer die App, ohne den WLAN-Schluessel."""
+    return dict((k, v) for k, v in cfg.items() if k != "wlan_key")
 
 
 def save_config(cfg):
@@ -211,6 +219,122 @@ class ParecSource:
         self.proc.kill()
 
 
+class NetPort:
+    """Verhaelt sich wie serial.Serial (read/write/close), spricht aber per TCP mit dem CYD im WLAN.
+    Erste Zeile ist die Anmeldung "A <Schluessel>", der CYD antwortet "#ok"."""
+
+    def __init__(self, host, port, key):
+        self.timeout = 0.2
+        self.rest = b""
+        self.sock = socket.create_connection((host, port), timeout=5)
+        try:
+            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self.sock.sendall(("A %s\n" % key).encode("ascii", "replace"))
+            buf = b""
+            while b"\n" not in buf:
+                chunk = self.sock.recv(256)
+                if not chunk:
+                    raise ConnectionError("CYD hat die Verbindung getrennt")
+                buf += chunk
+            line, self.rest = buf.split(b"\n", 1)
+            if not line.startswith(b"#ok"):
+                raise ConnectionError("CYD lehnt ab (WLAN neu einrichten)")
+            self.sock.settimeout(3)  # fuer sendall; gelesen wird per select
+        except Exception:
+            self.sock.close()
+            raise
+
+    def read(self, n):
+        if self.rest:
+            d, self.rest = self.rest, b""
+            return d
+        try:
+            if not select.select([self.sock], [], [], self.timeout)[0]:
+                return b""
+            d = self.sock.recv(max(n, 4096))
+        except OSError as e:
+            raise serial.SerialException(str(e))
+        if not d:
+            raise serial.SerialException("WLAN-Verbindung getrennt")
+        return d
+
+    def write(self, data):
+        try:
+            self.sock.sendall(data)
+        except OSError as e:  # auch Zeitlimit: halb gesendete Zeilen lassen sich nicht retten -> neu verbinden
+            raise serial.SerialException(str(e))
+
+    def reset_input_buffer(self):
+        pass
+
+    def close(self):
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.sock.close()
+
+
+class Beacons:
+    """Hoert auf die Meldungen der CYDs im WLAN (UDP-Broadcast alle 2 s): Kennung -> (IP, TCP-Port, Zeitpunkt)."""
+
+    def __init__(self):
+        self.seen = dict()
+        threading.Thread(target=self.loop, daemon=True).start()
+
+    def loop(self):
+        while True:
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                s.bind(("", WLAN_UDP))
+                while True:
+                    data, addr = s.recvfrom(256)
+                    f = data.decode("ascii", "replace").split()
+                    if len(f) >= 3 and f[0] == "CYDAMP" and f[2].isdigit():
+                        self.seen[f[1]] = (addr[0], int(f[2]), time.time())
+            except OSError as e:
+                print("WLAN-Suche (UDP %d):" % WLAN_UDP, e, file=sys.stderr)
+                time.sleep(30)
+
+    def find(self, wid, max_age=7):
+        hit = self.seen.get(wid)
+        if hit and time.time() - hit[2] < max_age:
+            return "wlan:%s:%d" % hit[:2]
+        return None
+
+    def guess(self, wid, last_ip):
+        """Falls die Broadcasts nicht ankommen (Firewall blockt eingehendes UDP, z.B. ufw): zuletzt bekannte IP
+        und Geraete aus der Nachbartabelle, deren MAC auf die Kennung endet. Probiert nur den TCP-Port."""
+        cands = [last_ip] if last_ip else []
+        cands += [ip for ip in neighbor_ips(wid) if ip not in cands]
+        for ip in cands:
+            try:
+                socket.create_connection((ip, WLAN_TCP), timeout=0.7).close()
+                return "wlan:%s:%d" % (ip, WLAN_TCP)
+            except OSError:
+                pass
+        return None
+
+
+def neighbor_ips(wid):
+    """IPs aus der ARP-/Nachbartabelle, deren MAC-Adresse auf die CYD-Kennung (letzte 3 Bytes) endet."""
+    if len(wid) != 6:
+        return []
+    want = [sep.join(wid[i:i + 2] for i in (0, 2, 4)) for sep in (":", "-")]
+    try:
+        out = subprocess.run(["arp", "-a"] if cydplat.IS_WIN else ["ip", "neigh"], capture_output=True, text=True,
+                             timeout=3, **(dict(creationflags=0x08000000) if cydplat.IS_WIN else dict())).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    ips = []
+    for ln in out.lower().splitlines():
+        f = ln.split()
+        if f and any(x.endswith(w) for x in f for w in want):
+            ips.append(f[0])
+    return ips
+
+
 class Bridge:
     def __init__(self, port, config, use_api=True):
         self.config = config
@@ -247,6 +371,13 @@ class Bridge:
         self.alive = True
         self.watch = (media_win.PlayerWatch if IS_WIN else PlayerWatch)(self.poke.set)  # neue Titel sofort zum CYD
         self.vol_dirty, self.vol_at, self.vol_proc = True, 0.0, None
+        self.wlan = port.startswith("wlan:")
+        self.wifi_scan = ("", 0.0)  # letzte Antwort der WLAN-Suche (Zeile, Zeitpunkt)
+        self.wlan_pending = False  # WLAN gerade per USB eingerichtet: Kennung aus der naechsten #cfg merken
+        if self.wlan:  # "wlan:IP:Port" - CYD im WLAN (siehe Beacons)
+            host, tcp = port[5:].rsplit(":", 1)
+            self.ser = NetPort(host, int(tcp), config.get("wlan_key", ""))
+            return
         self.ser = serial.Serial()
         self.ser.port, self.ser.baudrate, self.ser.timeout = port, BAUD, 0.2
         self.ser.write_timeout = 3  # ein Cover (~25 KB) braucht ~0,6 s
@@ -322,14 +453,22 @@ class Bridge:
                 if b"\n" not in buf:
                     break
                 line, buf = buf.split(b"\n", 1)
-                line = line.strip().decode("ascii", "replace")
+                line = line.strip().decode("utf-8", "replace")  # SSIDs der WLAN-Suche koennen Umlaute haben
                 if line == "SCR" and self.scr_path:
                     self.scr_need = screenshot.W * screenshot.H * 2
                 elif line.startswith("!"):
                     self.command(line[1:])
+                elif line.startswith("#wifi"):
+                    self.wifi_scan = (line, time.time())
                 elif line.startswith("#cfg\t"):
                     self.cyd_cfg = dict(kv.split("=", 1) for kv in line.split("\t")[1:] if "=" in kv)
                     self.cyd_cfg_at = time.time()
+                    wid, ip = self.cyd_cfg.get("wid", ""), self.cyd_cfg.get("ip", "")
+                    if ip and ip != self.config.get("wlan_ip"):  # fuer die Suche ohne Broadcast (Firewall)
+                        self.apply_config(dict(wlan_ip=ip))
+                    if self.wlan_pending and wid:  # gerade eingerichtet: diesen CYD kuenftig im WLAN suchen
+                        self.wlan_pending = False
+                        self.apply_config(dict(wlan_id=wid))
                 elif line.startswith("#"):
                     print("CYD:", line[1:])  # Diagnose (z.B. Antwort auf "X")
             if self.scr_path and time.time() - self.scr_started > 10:
@@ -927,7 +1066,7 @@ class Bridge:
             connected=self.alive, port=self.port, player=self.friendly(self.current) if self.current else "",
             players=[self.friendly(p) for p in self.players], track=track, volume=self.vol,
             cyd=self.cyd_cfg, cyd_age=round(time.time() - self.cyd_cfg_at, 1) if self.cyd_cfg_at else None,
-            config=self.config, api_logged_in=bool(self.api.tok and self.api.tok.get("refresh_token")),
+            config=public_config(self.config), link="wlan" if self.wlan else "usb", api_logged_in=bool(self.api.tok and self.api.tok.get("refresh_token")),
             api_active=self.api.ok, weather=self.weather_text,
         )
 
@@ -949,7 +1088,39 @@ class Bridge:
             return dict(error="unbekannt: " + cmd)
         if op == "config":
             self.apply_config(req.get("set") or dict())
-            return dict(ok=True, config=self.config)
+            return dict(ok=True, config=public_config(self.config))
+        if op == "wlan_scan":  # WLANs in Reichweite des CYD (dauert ein paar Sekunden)
+            asked = time.time()
+            self.send(b"R\n", force=True)
+            while time.time() - asked < 10 and self.wifi_scan[1] < asked:
+                time.sleep(0.1)
+            line, at = self.wifi_scan
+            if at < asked:
+                return dict(error="keine Antwort vom CYD (Firmware zu alt?)")
+            nets = dict()
+            for f in line.split("\t")[1:]:
+                if f == "err=bt":
+                    return dict(error="Bluetooth-Ausgabe läuft am CYD - WLAN-Suche geht dann nicht")
+                rssi, enc, ssid = (f.split(",", 2) + ["", ""])[:3]
+                if ssid and rssi.lstrip("-").isdigit() and (ssid not in nets or int(rssi) > nets[ssid][0]):
+                    nets[ssid] = (int(rssi), enc == "1")
+            return dict(ok=True, networks=sorted(([k, v[0], v[1]] for k, v in nets.items()), key=lambda n: -n[1]))
+        if op == "wlan":  # WLAN des CYD einrichten (set=True: ssid, password) oder vergessen
+            if self.wlan:
+                return dict(error="WLAN laesst sich nur per USB einrichten")
+            if not req.get("set"):
+                self.send(b"J\n", force=True)
+                self.apply_config(dict(wlan_id="", wlan_key=""))
+                return dict(ok=True)
+            ssid, pw = str(req.get("ssid", "")), str(req.get("password", ""))
+            if not ssid or any(c in ssid + pw for c in "\t\r\n"):
+                return dict(error="ungueltiger WLAN-Name oder Passwort")
+            key = self.config.get("wlan_key") or secrets.token_hex(16)
+            self.apply_config(dict(wlan_key=key, wlan_id=""))
+            self.wlan_pending = True
+            self.send(("J\t%s\t%s\t%s\n" % (ssid, pw, key)).encode("utf-8"), force=True)
+            self.cfg_ask_at = time.time() - self.cfg_poll + 1.5
+            return dict(ok=True)
         if op == "screenshot":
             if self.scr_path:
                 return dict(error="Screenshot laeuft schon")

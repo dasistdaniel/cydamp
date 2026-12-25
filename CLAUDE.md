@@ -20,7 +20,9 @@ Windows. Überblick für Menschen: `README.md`. Code-Kommentare und Texte sind d
 ## Aufbau
 
 - `src/main.cpp` – Firmware (PlatformIO, TFT_eSPI, ESP8266Audio, ESP32-A2DP). `btout.h`/`btmenu.h`
-  Bluetooth-Ausgabe und -Menü, `fullvis.h` Vollbild-Visualisierungen.
+  Bluetooth-Ausgabe und -Menü, `fullvis.h` Vollbild-Visualisierungen, `netlink.h` WLAN-Verbindung zur Bridge
+  (alle Ausgaben an die Bridge über `host.print…`, nicht `Serial.print…`: `host` antwortet dorthin, wo zuletzt
+  Daten herkamen).
 - `tools/skin2c.py` – wandelt `.wsz` beim Build in `src/skins_gen.h` (Hook `tools/pio_skins.py`).
 - `tools/spotify_bridge.py` – Bridge PC ↔ CYD (Player, Cover, Spektrum, Liedtext, Wetter). Läuft allein oder in
   der App.
@@ -57,13 +59,25 @@ PC → CYD: `H` Lebenszeichen · `T\tStatus\tArtist\tTitel\tPos\tLänge\tVol\tSh
 · `C w h n` + n Bytes RGB565 big endian (Cover 112×112) · `Z unix utc-offset` (Uhr) · `S` Screenshot ·
 `Q` Einstellungen abfragen (Antwort `#cfg\tschluessel=wert…`) · `W 0|1` Playlist/Cover · `K n` Skin · `M n` Vis,
 `M 3 [n]` Vollbild · `N 0|1|2` Now-Playing · `Y 1` Standby · `B 0|1|-` Audio-Ausgabe · `X` Diagnose ·
-`U x y` / `U` virtueller Touch (drücken/ziehen, loslassen).
+`U x y` / `U` virtueller Touch (drücken/ziehen, loslassen) · `J\tSSID\tPasswort\tSchlüssel` WLAN einrichten,
+`J` vergessen (nur über USB angenommen).
+
+`#cfg` enthält auch `wifi=0|1|2|3` (aus, verbindet, im WLAN, Bridge per WLAN), `wid` (Kennung), `ip`, `wssid`.
+
+WLAN: Der CYD schickt alle 2 s per UDP-Broadcast an Port 4211 `CYDAMP <wid> 4210 <belegt>`. Die Bridge verbindet
+per TCP auf 4210, erste Zeile `A <Schlüssel>`, Antwort `#ok` (sonst `#denied`); danach dasselbe Protokoll wie
+über USB. Schlüssel und `wid` stehen in der App-Konfig (`wlan_key`, `wlan_id`); `wlan_key` nie ausgeben (die
+Bridge filtert ihn aus `state`). USB hat Vorrang, ohne USB sucht die App den CYD im WLAN (`Beacons`,
+`NetPort` in `spotify_bridge.py`). Bluetooth-Ausgabe schaltet das WLAN ab (`netStop` vor `btStartStack`).
+Fehlende NVS-Schlüssel nie mit `prefs.getString` lesen (loggt einen Fehler mitten in die Antwortzeile):
+`netPref` bzw. `prefs.isKey`.
 
 CYD → PC: `!befehl` (play, playpause, stop, next, prev, seek S, vol N, bal N, shuffle On|Off,
 loop None|Playlist|Track, player I, cover, fs) · `#cfg\t…` · `#…` Diagnose · `SCR` + 320×240×2 Bytes Screenshot.
 
 Steuer-Socket der App (eine JSON-Zeile hin/zurück): `state`, `cyd` (`line` an den CYD), `media`, `config`,
-`screenshot`, `simshot` (simuliertes Bild als PNG), `release`/`resume` (Port fürs Flashen), `restart`.
+`screenshot`, `simshot` (simuliertes Bild als PNG), `release`/`resume` (Port fürs Flashen), `restart`,
+`wlan` (`set`, `ssid`, `password` – nur bei USB-Verbindung).
 Aus Python: `cydplat.ctl_request(dict(op="state"))`.
 
 ## Testen

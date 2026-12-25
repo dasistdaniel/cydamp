@@ -100,6 +100,28 @@ def autostart_set(on):
         os.remove(AUTOSTART)
 
 
+def current_ssid():
+    """Name des WLANs, in dem der PC gerade ist (zum Vorbelegen), sonst ""."""
+    import subprocess
+    try:
+        if cydplat.IS_WIN:
+            out = subprocess.run(["netsh", "wlan", "show", "interfaces"], capture_output=True, text=True, timeout=3,
+                                 creationflags=0x08000000).stdout  # CREATE_NO_WINDOW
+            for ln in out.splitlines():
+                k, _, v = ln.partition(":")
+                if k.strip() == "SSID":
+                    return v.strip()
+        else:
+            out = subprocess.run(["nmcli", "-t", "-f", "active,ssid", "dev", "wifi"], capture_output=True, text=True,
+                                 timeout=3).stdout
+            for ln in out.splitlines():
+                if ln.startswith("yes:"):
+                    return ln[4:].replace("\\:", ":")
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ""
+
+
 def find_port():
     """/dev/cydamp (udev-Regel), sonst der erste CH340-Port (ohne Regel bzw. unter Windows der COM-Port)."""
     if os.path.exists("/dev/cydamp"):
@@ -121,14 +143,22 @@ class BridgeHost:
         self.running = True
         self.released = False  # Port fuers Flashen freigegeben
         self.status = "suche CYD ..."
+        self.beacons = bridge.Beacons()  # CYDs im WLAN
+        self.guess_at = 0.0
         threading.Thread(target=self.loop, daemon=True).start()
         threading.Thread(target=bridge.ctl_server, args=(self.handle, lambda: self.running), daemon=True).start()
 
     def loop(self):
         while self.running:
             port = None if self.released else find_port()
+            if not port and not self.released and self.config.get("wlan_id") and self.config.get("wlan_key"):
+                port = self.beacons.find(self.config["wlan_id"])  # nicht eingesteckt: im WLAN?
+                if not port and time.time() - self.guess_at > 10:
+                    self.guess_at = time.time()
+                    port = self.beacons.guess(self.config["wlan_id"], self.config.get("wlan_ip", ""))
             if not port:
-                self.status = "Port freigegeben (Flashen)" if self.released else "CYD nicht eingesteckt"
+                self.status = "Port freigegeben (Flashen)" if self.released else (
+                    "CYD nicht eingesteckt und nicht im WLAN" if self.config.get("wlan_id") else "CYD nicht eingesteckt")
                 time.sleep(self.POLL_S)
                 continue
             self.status = "verbinde mit %s ..." % port
@@ -142,7 +172,7 @@ class BridgeHost:
             self.bridge = b
             if self.released or not self.running:
                 b.stop()  # Freigabe kam waehrend des Verbindens
-            self.status = "verbunden ueber " + port
+            self.status = "verbunden ueber " + ("WLAN (%s)" % port[5:].rsplit(":", 1)[0] if b.wlan else port)
             print("Bridge verbunden:", port)
             try:
                 b.run(ctl=False)
@@ -187,14 +217,14 @@ class BridgeHost:
             self.stop_bridge()
             return dict(ok=True)
         if op == "state":
-            st = b.state() if b else dict(connected=False, cyd=dict(), config=self.config, track=dict(),
+            st = b.state() if b else dict(connected=False, cyd=dict(), config=bridge.public_config(self.config), track=dict(),
                                           api_logged_in=False, api_active=False, weather="")
             st.update(status=self.status, released=self.released, connected=b is not None and b.alive)
             return st
         if op == "config" and not b:  # ohne CYD nur speichern, gilt beim naechsten Verbinden
             self.config.update((k, v) for k, v in (req.get("set") or dict()).items() if k in bridge.CONFIG_DEFAULTS)
             bridge.save_config(self.config)
-            return dict(ok=True, config=self.config)
+            return dict(ok=True, config=bridge.public_config(self.config))
         if not b:
             return dict(error="CYD nicht verbunden")
         return b.handle_ctl(req)
@@ -400,6 +430,7 @@ class SimWindow(QWidget):
 
 class Signals(QObject):
     login_done = Signal(str)
+    wifi_found = Signal(object)
 
 
 class Settings(QWidget):
@@ -412,10 +443,12 @@ class Settings(QWidget):
         self.synced_cyd, self.synced_cfg = None, None
         self.sig = Signals()
         self.sig.login_done.connect(self.login_finished)
+        self.sig.wifi_found.connect(self.wlan_scanned)
         tabs = QTabWidget()
         tabs.addTab(self.tab_display(), "Anzeige")
         tabs.addTab(self.tab_audio(), "Audio")
         tabs.addTab(self.tab_bridge(), "Bridge")
+        tabs.addTab(self.tab_wlan(), "WLAN")
         tabs.addTab(self.tab_general(), "Allgemein")
         self.offline = QLabel()
         self.offline.setWordWrap(True)
@@ -521,6 +554,43 @@ class Settings(QWidget):
         f.addRow(box)
         return w
 
+    def tab_wlan(self):
+        w = QWidget()
+        f = QFormLayout(w)
+        self.wl_state = QLabel("-")
+        self.wl_state.setWordWrap(True)
+        f.addRow("Zustand:", self.wl_state)
+        self.wl_ssid = QComboBox()
+        self.wl_ssid.setEditable(True)
+        self.wl_ssid.lineEdit().setPlaceholderText("Name des WLANs (2,4 GHz)")
+        self.wl_ssid.setEditText(current_ssid())
+        self.wl_scan = QPushButton("Suchen")
+        self.wl_scan.setToolTip("Der CYD sucht WLANs in seiner Reichweite (nur 2,4 GHz)")
+        self.wl_scan.clicked.connect(self.wlan_scan)
+        row = QHBoxLayout()
+        row.addWidget(self.wl_ssid, 1)
+        row.addWidget(self.wl_scan)
+        f.addRow("WLAN:", row)
+        self.wl_pass = QLineEdit()
+        self.wl_pass.setEchoMode(QLineEdit.EchoMode.Password)
+        f.addRow("Passwort:", self.wl_pass)
+        self.wl_send = QPushButton("Auf den CYD übertragen")
+        self.wl_send.clicked.connect(self.wlan_send)
+        self.wl_forget = QPushButton("WLAN am CYD löschen")
+        self.wl_forget.clicked.connect(self.wlan_forget)
+        row = QHBoxLayout()
+        row.addWidget(self.wl_send)
+        row.addWidget(self.wl_forget)
+        f.addRow("", row)
+        hint = QLabel("Einrichten geht nur, solange der CYD per USB verbunden ist. Danach reicht ein USB-Netzteil: "
+                      "die App findet den CYD im WLAN von selbst (PC und CYD im selben Netz). Das Passwort bleibt nur "
+                      "auf dem CYD gespeichert. Bluetooth-Ausgabe am CYD und WLAN schließen sich aus: spielt der CYD "
+                      "allein über Bluetooth, ist das WLAN bis zum nächsten Neustart aus.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: gray")
+        f.addRow(hint)
+        return w
+
     def tab_general(self):
         w = QWidget()
         f = QFormLayout(w)
@@ -609,6 +679,52 @@ class Settings(QWidget):
             self.config(spotify_api=True)  # Bridge liest die neue Anmeldung ein
             QMessageBox.information(self, "CYDamp", "Bei Spotify angemeldet.")
 
+    def wlan_send(self):
+        c = self.wl_ssid  # Listeneintrag (mit Empfangsbalken) oder selbst getippter Name
+        picked = c.currentIndex() >= 0 and c.currentText() == c.itemText(c.currentIndex())
+        ssid = c.currentData() if picked and c.currentData() else c.currentText().strip()
+        pw = self.wl_pass.text()
+        if not ssid:
+            QMessageBox.warning(self, "CYDamp", "Bitte den Namen des WLANs eintragen.")
+            return
+        r = ctl(dict(op="wlan", set=True, ssid=ssid, password=pw), 5)
+        if not r or r.get("error"):
+            QMessageBox.warning(self, "CYDamp", "Nicht übertragen: " + (r or dict()).get("error", "CYD nicht verbunden"))
+            return
+        self.wl_pass.clear()
+        self.wl_state.setText("übertragen, CYD verbindet sich ...")
+        QTimer.singleShot(1500, self.app.refresh)
+
+    def wlan_scan(self):
+        self.wl_scan.setEnabled(False)
+        self.wl_scan.setText("Suche ...")
+        threading.Thread(target=lambda: self.sig.wifi_found.emit(ctl(dict(op="wlan_scan"), 15)), daemon=True).start()
+
+    def wlan_scanned(self, r):
+        self.wl_scan.setEnabled(True)
+        self.wl_scan.setText("Suchen")
+        if not r or r.get("error"):
+            QMessageBox.warning(self, "CYDamp", "WLAN-Suche fehlgeschlagen: " + (r or dict()).get("error", "CYD nicht verbunden"))
+            return
+        nets = r.get("networks") or []
+        if not nets:
+            QMessageBox.information(self, "CYDamp", "Der CYD findet kein WLAN (er kann nur 2,4 GHz).")
+            return
+        typed = self.wl_ssid.currentText().strip()
+        self.wl_ssid.clear()
+        for ssid, rssi, enc in nets:  # nach Empfang sortiert, bestes zuerst
+            bars = "▂▄▆█"[:max(1, min(4, (rssi + 100) // 12))]
+            self.wl_ssid.addItem("%s   %s%s" % (ssid, bars, "" if enc else "  (offen)"), ssid)
+        known = [n[0] for n in nets]
+        self.wl_ssid.setCurrentIndex(known.index(typed) if typed in known else 0)
+        self.wl_ssid.showPopup()
+
+    def wlan_forget(self):
+        r = ctl(dict(op="wlan", set=False), 5)
+        if not r or r.get("error"):
+            QMessageBox.warning(self, "CYDamp", "Nicht gelöscht: " + (r or dict()).get("error", "CYD nicht verbunden"))
+        QTimer.singleShot(700, self.app.refresh)
+
     def set_autostart(self, on):
         autostart_set(on)
 
@@ -653,6 +769,24 @@ class Settings(QWidget):
             for wdg in (self.player, self.weather, self.lyrics, self.api):
                 wdg.blockSignals(False)
         self.weather_now.setText(st.get("weather") or "")
+        usb = online and st.get("link") == "usb"
+        self.wl_send.setEnabled(usb)
+        if self.wl_scan.text() == "Suchen":
+            self.wl_scan.setEnabled(usb)
+        self.wl_forget.setEnabled(usb)
+        ws = cyd.get("wifi")
+        if st.get("link") == "wlan":
+            txt = "Verbunden über WLAN"
+        elif ws is None:
+            txt = "unbekannt (CYD nicht verbunden)" if not online else "Firmware ohne WLAN"
+        else:
+            txt = dict(zip("0123", ("nicht eingerichtet", "verbindet mit „%s“ ..." % cyd.get("wssid", ""),
+                                    "im WLAN „%s“" % cyd.get("wssid", ""), "Bridge per WLAN"))).get(ws, ws)
+        if cyd.get("ip"):
+            txt += " – %s" % cyd["ip"]
+        if cfg.get("wlan_id") and st.get("link") != "wlan":
+            txt += "\nOhne USB verbindet sich die App per WLAN."
+        self.wl_state.setText(txt)
         self.api_state.setText("Angemeldet" + (" und aktiv" if st.get("api_active") else " (abgeschaltet)")
                                if st.get("api_logged_in") else "Nicht angemeldet (braucht Spotify Premium)")
         self.st_conn.setText(st.get("status", "-").replace("ueber", "über"))

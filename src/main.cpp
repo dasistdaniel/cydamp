@@ -12,7 +12,6 @@
 #include <vector>
 #include <algorithm>
 #include "AudioFileSourceSD.h"
-#include "AudioFileSourcePROGMEM.h"
 #include "AudioFileSourceID3.h"
 #include "AudioGeneratorMP3.h"
 #include "AudioOutputI2S.h"
@@ -202,14 +201,16 @@ int localVolume = 60;
 bool localShuffle = false, localRepeat = true;
 const char *LOOP_NAMES[3] = {"None", "Playlist", "Track"};
 
+#include "netlink.h"
+
 void hostSend(const char *fmt, ...) {
   char b[64];
   va_list ap;
   va_start(ap, fmt);
   vsnprintf(b, sizeof(b), fmt, ap);
   va_end(ap);
-  Serial.print('!');
-  Serial.println(b);
+  host.print('!');
+  host.println(b);
 }
 
 #define VIS_N 512
@@ -346,27 +347,8 @@ class CydOut : public AudioOutputI2S {
 
 CydOut *out;
 AudioGeneratorMP3 *mp3;
-AudioFileSource *fsrc = nullptr;  // SD-Datei oder eingebauter Demo-Titel
+AudioFileSource *fsrc = nullptr;  // SD-Datei
 
-// Eingebaute Demo-Titel (platformio.ini: board_build.embed_files), Playlist-Pfad "#demo/<n>/<Name>"
-#define DEMO_SYM(n)                                                    \
-  extern const uint8_t _binary_data_demo##n##_mp3_start[] asm("_binary_data_demo" #n "_mp3_start"); \
-  extern const uint8_t _binary_data_demo##n##_mp3_end[] asm("_binary_data_demo" #n "_mp3_end");
-DEMO_SYM(1)
-DEMO_SYM(2)
-DEMO_SYM(3)
-DEMO_SYM(4)
-struct Demo {
-  const char *name;
-  const uint8_t *start, *end;
-};
-const Demo DEMOS[] = {
-    {"Pixel Rush", _binary_data_demo1_mp3_start, _binary_data_demo1_mp3_end},
-    {"Llama Overdrive", _binary_data_demo2_mp3_start, _binary_data_demo2_mp3_end},
-    {"Boss Fight", _binary_data_demo3_mp3_start, _binary_data_demo3_mp3_end},
-    {"Stereo-Test (links, rechts, Mitte)", _binary_data_demo4_mp3_start, _binary_data_demo4_mp3_end},
-};
-#define DEMO_COUNT (int)(sizeof(DEMOS) / sizeof(DEMOS[0]))
 AudioFileSourceID3 *id3 = nullptr;
 uint32_t fileSize = 0, startPos = 0;
 char tagArtist[64], tagTitle[64];
@@ -476,15 +458,9 @@ void startTrack(int idx) {
   kbps = 0;
   composeTitle();
 
-  if (path.startsWith("#demo/")) {
-    int d = path.charAt(6) - '0';
-    if (d < 0 || d >= DEMO_COUNT) return;
-    fsrc = new AudioFileSourcePROGMEM(DEMOS[d].start, DEMOS[d].end - DEMOS[d].start);
-  } else {
-    fsrc = new AudioFileSourceSD(path.c_str());
-  }
+  fsrc = new AudioFileSourceSD(path.c_str());
   if (!fsrc->isOpen()) {
-    Serial.printf("Kann %s nicht oeffnen\n", path.c_str());
+    host.printf("Kann %s nicht oeffnen\n", path.c_str());
     stopTrack();
     return;
   }
@@ -494,7 +470,7 @@ void startTrack(int idx) {
   out->samples = 0;
   out->setVolume(volume);
   if (!mp3->begin(id3, out)) {
-    Serial.println("MP3 begin fehlgeschlagen");
+    host.println("MP3 begin fehlgeschlagen");
     stopTrack();
     return;
   }
@@ -502,7 +478,7 @@ void startTrack(int idx) {
   if (startPos > 4096) startPos -= 2048;  // grob: Decoder-Puffer abziehen
   else startPos = 0;
   pstate = ST_PLAY;
-  Serial.printf("Spiele %d: %s\n", idx + 1, path.c_str());
+  host.printf("Spiele %d: %s\n", idx + 1, path.c_str());
 }
 
 void nextTrack(bool userPressed) {
@@ -570,15 +546,12 @@ void rescan() {
     });
   }
   xSemaphoreTake(plMutex, portMAX_DELAY);
-  bool demo = list.empty();  // ohne SD-Karte (oder ohne MP3s): eingebaute Demo-Titel
-  if (demo)
-    for (int i = 0; i < DEMO_COUNT; i++) list.push_back(String("#demo/") + i + "/" + DEMOS[i].name + ".mp3");
   playlist.swap(list);
   playlistVer++;
   xSemaphoreGive(plMutex);
-  Serial.printf("SD %s, %d MP3s%s\n", sdOk ? "ok" : "FEHLT", (int)playlist.size(), demo ? " (Demo)" : "");
-  if (!sdOk) setTitle("Keine SD-Karte - Demo-Titel: PLAY druecken");
-  else if (demo) setTitle("Keine MP3s auf der SD-Karte - Demo-Titel: PLAY druecken");
+  host.printf("SD %s, %d MP3s\n", sdOk ? "ok" : "FEHLT", (int)playlist.size());
+  if (!sdOk) setTitle("Keine SD-Karte - MP3s auf eine FAT32-Karte kopieren");
+  else if (playlist.empty()) setTitle("Keine MP3s auf der SD-Karte");
   else setTitle("CYDamp - PLAY druecken oder Titel antippen");
 }
 
@@ -1615,7 +1588,7 @@ void enterStandby() {
   standby = true;
   setBacklight(BL_STANDBY);
   drawStandby(true);
-  Serial.println("Standby");
+  host.println("Standby");
 }
 
 void leaveStandby() {
@@ -2126,7 +2099,7 @@ void handleTouch() {
     T.sy = T.y = y;
     T.dragging = false;
     T.tgt = TG_NONE;
-    Serial.printf("Touch %d,%d raw %d,%d\n", x, y, lastRawX, lastRawY);
+    host.printf("Touch %d,%d raw %d,%d\n", x, y, lastRawX, lastRawY);
     if (y >= 44 && y < 62 && x >= BAL_X - 6 && remoteMode) {
       T.tgt = TG_BAL;
       setBalFromX(x);
@@ -2260,12 +2233,12 @@ void handleTouch() {
 // ---------------- Host-Protokoll ----------------
 void screenshot() {
   static uint16_t line[320];
-  Serial.print("SCR\n");
+  host.print("SCR\n");
   for (int y = 0; y < 240; y++) {
     tft.readRect(0, y, 320, 1, line);
-    Serial.write((uint8_t *)line, sizeof(line));
+    host.write((uint8_t *)line, sizeof(line));
   }
-  Serial.flush();
+  host.flush();
 }
 
 void setPlaylistTitle() {
@@ -2318,7 +2291,7 @@ void fullRedraw() {
 void nextSkin() {
   selectSkin((skinIdx + 1) % (SKIN_COUNT + 1));
   prefs.putString("skin", skinName(skinIdx));
-  Serial.printf("Skin: %s\n", skinName(skinIdx));
+  host.printf("Skin: %s\n", skinName(skinIdx));
   fullRedraw();
 }
 
@@ -2335,7 +2308,7 @@ void enterRemote() {
   if (btEnabled) {
     // Bridge kommt, Bluetooth laeuft: neu starten, damit der Speicher wieder frei ist (der Stack laesst
     // sich nicht sauber beenden). Nach dem Neustart bleibt Bluetooth aus, solange die Bridge da ist.
-    Serial.println("Bridge verbunden - Neustart ohne Bluetooth");
+    host.println("Bridge verbunden - Neustart ohne Bluetooth");
     delay(100);
     ESP.restart();
   }
@@ -2494,22 +2467,33 @@ void handleHostLine(char *l) {
     int load = xAt ? 100 - (int)((uint64_t)(loopIdleUs - xIdle) * 100 / span) : -1;
     float fps = xAt ? (loopFrames - xFrames) * 1e6f / span : 0;
     xAt = us, xIdle = loopIdleUs, xFrames = loopFrames;
-    Serial.printf("#heap frei=%u min=%u block=%u bt=%d ziel=%s geraete=%d unterlauf=%u last=%d%% fps=%.1f\n",
+    host.printf("#heap frei=%u min=%u block=%u bt=%d ziel=%s geraete=%d unterlauf=%u last=%d%% fps=%.1f\n",
                   ESP.getFreeHeap(), ESP.getMinFreeHeap(), ESP.getMaxAllocHeap(), btSearchPaused ? -btState() : btState(), btTarget, (int)btDevN,
                   (unsigned)btUnderruns, load, fps);
-    for (int i = 0; i < btDevN; i++) Serial.printf("#bt %d %s %d\n", i, btDevs[i].name, btDevs[i].rssi);
+    for (int i = 0; i < btDevN; i++) host.printf("#bt %d %s %d\n", i, btDevs[i].name, btDevs[i].rssi);
+    return;
+  }
+  if (l[0] == 'R' && l[1] == 0) {  // WLANs suchen
+    if (btEnabled) host.print("#wifi\terr=bt\n");  // Bluetooth belegt Funk und Speicher
+    else netScanStart();
+    return;
+  }
+  if (l[0] == 'J' && (l[1] == 0 || l[1] == '\t')) {
+    netConfigure(l[1] ? l + 2 : nullptr);  // WLAN einrichten (nur ueber USB)
     return;
   }
   if (l[0] == 'Q' && l[1] == 0) {
     // Einstellungen fuer die Companion-App: eine Zeile, Felder durch Tab getrennt, Listen durch '|'
-    Serial.printf("#cfg\tskin=%d\tskins=CYDamp", skinIdx);
-    for (int i = 0; i < SKIN_COUNT; i++) Serial.printf("|%s", SKINS[i]->name);
-    Serial.printf("\tvism=%d\tview=%d\tfx=%d\tfxs=", visMode, plView, fsPreset);
-    for (int i = 0; i < FX_COUNT; i++) Serial.printf(i ? "|%s" : "%s", FX_NAMES[i]);
-    Serial.printf("\tout=%d\tbttgt=%s\tbt=%d\tfs=%d\tnp=%d\tnpl=%d\tbm=%d\tstandby=%d\tsh=%d\trp=%d\tlp=%d\theap=%u\n",
+    host.printf("#cfg\tskin=%d\tskins=CYDamp", skinIdx);
+    for (int i = 0; i < SKIN_COUNT; i++) host.printf("|%s", SKINS[i]->name);
+    host.printf("\tvism=%d\tview=%d\tfx=%d\tfxs=", visMode, plView, fsPreset);
+    for (int i = 0; i < FX_COUNT; i++) host.printf(i ? "|%s" : "%s", FX_NAMES[i]);
+    host.printf("\tout=%d\tbttgt=%s\tbt=%d\tfs=%d\tnp=%d\tnpl=%d\tbm=%d\tstandby=%d\tsh=%d\trp=%d\tlp=%d\theap=%u",
                   btChosen ? 1 : 0, btTarget, btSearchPaused ? -btState() : btState(), fsActive ? 1 : 0,
                   npFull ? 1 : 0, npLyrFull ? 1 : 0, btMenu ? 1 : 0, standby ? 1 : 0, shuffleOn ? 1 : 0,
                   repeatOn ? 1 : 0, remoteLoop, ESP.getFreeHeap());
+    host.printf("\twifi=%d\twid=%s\tip=%s\twssid=%s\n", netState(), netOn ? netId : "",
+                netState() >= 2 ? WiFi.localIP().toString().c_str() : "", netSsid);
     return;
   }
   if (l[0] == 'U' && (l[1] == 0 || l[1] == ' ')) {
@@ -2720,8 +2704,10 @@ void pollSerial() {
   while ((avail = Serial.available()) > 0) {
     size_t got = Serial.read(in, min((size_t)avail, sizeof(in)));
     if (!got) break;
+    netViaTcp = false;  // USB spricht: Antworten wieder ueber USB
     feedSerial(in, got);
   }
+  netPoll();
 }
 
 // ---------------- Setup / Loop ----------------
@@ -2777,11 +2763,12 @@ void setup() {
   plMutex = xSemaphoreCreateMutex();
   xTaskCreatePinnedToCore(audioTask, "audio", 12288, nullptr, 5, nullptr, 0);
 
-  Serial.printf("Speicher frei: %u (groesster Block %u)\n", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+  host.printf("Speicher frei: %u (groesster Block %u)\n", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
   prefs.getString("bttgt", "").toCharArray(btTarget, sizeof(btTarget));
   // Bluetooth erst starten, wenn klar ist, dass keine Bridge da ist (siehe loop): im Fernsteuer-Modus
   // kommt der Ton vom PC, und der Speicher wird fuer Cover und Vollbild-Visualisierung gebraucht
   btChosen = prefs.getInt("out", 0) == 1;
+  netStart();  // WLAN, falls eingerichtet
 }
 
 void loop() {
@@ -2810,7 +2797,12 @@ void loop() {
   loopFrames++;
 
   if (remoteMode && now - lastHostMsg > 4000) leaveRemote();
-  if (btChosen && !btEnabled && !remoteMode && now > 6000) btStartStack();  // lokal: jetzt Bluetooth
+  // lokal: jetzt Bluetooth. Mit WLAN laenger warten (die Bridge braucht ein paar Sekunden ins Netz), und
+  // vorher das WLAN abschalten - beides zusammen ist ohne PSRAM zu viel fuer Speicher und Funk
+  if (btChosen && !btEnabled && !remoteMode && now > (netOn ? 20000u : 6000u)) {
+    netStop();
+    btStartStack();
+  }
   if (remoteMode && pstate == ST_PLAY && T.tgt != TG_SEEK) {
     float p = remotePos + (now - remotePosAt) / 1000.0f;
     posSec = (durSec > 0) ? min(p, (float)durSec) : p;

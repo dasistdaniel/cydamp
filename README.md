@@ -18,8 +18,7 @@ Am Gerät wirken die Farben heller.</sub>
 
 ## Funktionen
 
-- **MP3-Player:** spielt MP3s von der SD-Karte (FAT32, beliebige Unterordner). Ohne SD-Karte laufen eingebaute
-  Demo-Titel (`data/`, synthetisch erzeugt mit `tools/make_demo.py`).
+- **MP3-Player:** spielt MP3s von der SD-Karte (FAT32, beliebige Unterordner).
 - **Winamp-Look:** Hauptfenster mit Spektrum bzw. Oszilloskop, Lauftext, Lautstärke, Balance und Playlist.
   Klassische Winamp-Skins (`.wsz`) werden beim Build eingebaut (siehe unten).
 - **Vollbild-Visualisierungen**, Cover-Vollansicht mit Liedtext, Standby-Uhr mit Wetter.
@@ -60,7 +59,7 @@ uv run --script tools/cydamp_tray.py
 ```
 
 - verbindet sich automatisch, sobald der CYD eingesteckt wird (`/dev/cydamp`, der CH340-Port bzw. unter
-  Windows dessen COM-Port)
+  Windows dessen COM-Port), oder per WLAN (siehe unten)
 - Einstellungen für Anzeige, Audio-Ausgabe, Player, Wetter-Ort und Liedtexte
 - **Live-Bildschirm:** zeichnet nach, was der CYD gerade zeigt (ohne Vollbild-Effekte); Klicks wirken
   wie Fingertipps am Gerät. Öffnen per Doppelklick aufs Tray-Icon oder mit `--sim`.
@@ -84,6 +83,22 @@ deinen Benutzer in der Registry ein (`HKCU\…\Run`). Einstellungen liegen in `%
 
 Der Live-Bildschirm nutzt die Schriften aus `.pio/libdeps`, braucht also einmal einen Firmware-Build
 (auf demselben Rechner).
+
+### Ohne Kabel: per WLAN
+
+Der CYD kann statt am PC an einem beliebigen USB-Netzteil hängen und die Daten per WLAN bekommen:
+
+1. CYD per USB anschließen, in der App unter **Einstellungen → WLAN** Netzname und Passwort eintragen und
+   „Auf den CYD übertragen" klicken. Der CYD kann nur 2,4-GHz-Netze.
+2. CYD abziehen und an ein Netzteil stecken. Die App findet ihn nach ein paar Sekunden im WLAN.
+
+Das Passwort bleibt nur auf dem CYD gespeichert. Die App vergibt beim Einrichten einen zufälligen Schlüssel;
+nur wer ihn kennt, kann den CYD steuern. Der CYD meldet sich per UDP-Broadcast (Port 4211), die Verbindung
+läuft über TCP-Port 4210 im lokalen Netz. Unter Windows fragt die Firewall beim ersten Mal, ob Python im
+privaten Netz empfangen darf – das braucht die Suche.
+
+Grenzen: Flashen geht weiter nur per USB. Bluetooth-Ausgabe am CYD und WLAN teilen sich Funk und Speicher;
+spielt der CYD allein über einen Bluetooth-Lautsprecher, schaltet er das WLAN bis zum nächsten Neustart ab.
 
 Weitere Werkzeuge in `tools/`:
 
