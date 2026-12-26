@@ -134,7 +134,7 @@ Preferences prefs;
 
 // ---------------- Gemeinsamer Zustand ----------------
 enum { ST_STOP = 0, ST_PLAY = 1, ST_PAUSE = 2 };
-enum { C_PLAY_IDX, C_PAUSE, C_STOP, C_SEEK, C_NEXT, C_PREV, C_RESCAN, C_RESTART };
+enum { C_PLAY_IDX, C_PAUSE, C_STOP, C_SEEK, C_NEXT, C_PREV, C_RESCAN, C_RESTART, C_JINGLE };
 struct Msg {
   uint8_t cmd;
   int32_t arg;
@@ -572,6 +572,45 @@ void updateStats() {
   }
 }
 
+// Easter Egg: kurzer Lama-Jingle (eigene Melodie, Pulswelle wie beim SID), nur wenn lokal nichts spielt
+void playJingle() {
+  if (pstate != ST_STOP) return;
+  // Frequenz Hz (0 = Pause), Dauer ms; zum Schluss ein "Peitschen"-Glissando
+  static const int16_t NOTES[][2] = {{523, 100}, {659, 100}, {784, 100}, {1047, 200}, {0, 70},
+                                     {784, 100}, {1047, 300}, {0, 90}};
+  const int rate = 22050;
+  out->begin();
+  out->SetRate(rate);
+  out->SetBitsPerSample(16);
+  out->SetChannels(2);
+  auto put = [](int16_t v) {
+    int16_t smp[2] = {v, v};
+    while (!out->ConsumeSample(smp)) vTaskDelay(1);
+  };
+  uint32_t ph = 0;  // Phase 16.16
+  for (auto &n : NOTES) {
+    int len = rate * n[1] / 1000;
+    for (int i = 0; i < len; i++) {
+      int16_t v = 0;
+      if (n[0]) {
+        ph += (uint32_t)n[0] * 65536u / rate;
+        int env = 5000 - 3500 * i / len;  // leicht abklingend
+        v = (ph & 0xFFFF) < 0x4000 ? env : -env;  // 25 % Tastgrad
+      }
+      put(v);
+    }
+  }
+  int len = rate / 4;
+  for (int i = 0; i < len; i++) {
+    int f = 300 + 1700 * i / len;
+    ph += (uint32_t)f * 65536u / rate;
+    put((ph & 0xFFFF) < 0x8000 ? 3500 : -3500);
+  }
+  for (int i = 0; i < rate / 10; i++) put(0);
+  vTaskDelay(150);  // DMA-Puffer ausspielen lassen
+  out->stop();
+}
+
 void audioTask(void *) {
   rescan();
   uint32_t lastStat = 0;
@@ -593,6 +632,7 @@ void audioTask(void *) {
         case C_NEXT: nextTrack(true); break;
         case C_PREV: prevTrack(); break;
         case C_RESCAN: rescan(); break;
+        case C_JINGLE: playJingle(); break;
         case C_SEEK:
           if (pstate != ST_STOP && id3 && durSec > 0) {
             float f = m.arg / 1000.0f;
@@ -1928,7 +1968,7 @@ void drawTitleScroll() {
 }
 
 // ---------------- Touch-Logik ----------------
-enum { TG_NONE, TG_VOL, TG_SEEK, TG_BTN, TG_LIST, TG_SBAR, TG_BAL, TG_PLBAR, TG_SKIN, TG_VIS, TG_COVER };
+enum { TG_NONE, TG_VOL, TG_SEEK, TG_BTN, TG_LIST, TG_SBAR, TG_BAL, TG_PLBAR, TG_SKIN, TG_VIS, TG_COVER, TG_LOGO };
 void togglePlView();
 void nextSkin();
 struct {
@@ -2024,9 +2064,17 @@ void setBalFromX(int x) {
   }
 }
 
+#include "easter.h"
+
 void handleTouch() {
   int x, y;
   bool pressed = readTouch(x, y);
+  if (eggActive) {
+    eggTouch(pressed);
+    if (!eggActive) T.down = true, T.tgt = TG_NONE;  // Tipp hat beendet: Loslassen loest nichts aus
+    if (!pressed) T.down = false;
+    return;
+  }
   if (standby) {
     // Beruehrung weckt nur auf, loest aber nichts aus
     if (pressed && !T.down) {
@@ -2086,6 +2134,11 @@ void handleTouch() {
     npEnter();
     return;
   }
+  if (pressed && T.down && T.tgt == TG_LOGO && millis() - T.t0 > 800) {  // Logo halten: Easter Egg
+    T.tgt = TG_NONE;
+    eggStart();
+    return;
+  }
   if (pressed && T.down && T.tgt == TG_VIS && millis() - T.t0 > 600) {
     T.tgt = TG_NONE;
     fsEnter();
@@ -2123,6 +2176,8 @@ void handleTouch() {
     } else if (y >= LIST_Y - 2) {
       T.tgt = TG_LIST;
       T.scrollStart = scrollTop;
+    } else if (y >= 78 && y < 98 && x >= 268) {
+      T.tgt = TG_LOGO;  // CYDamp-Logo rechts in der Knopfleiste (bei Skins deren Logo)
     } else {
       for (int i = 0; i < B_COUNT; i++)
         if (inBtn(i, x, y)) {
@@ -2839,6 +2894,10 @@ void loop() {
       drawStandby(false);
       return;
     }
+  }
+  if (eggActive) {
+    eggFrame();
+    return;
   }
   if (fsActive) {
     fsFrame();
