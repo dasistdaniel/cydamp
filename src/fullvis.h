@@ -461,6 +461,8 @@ static void fsPush() {
 void fsEnter() {
   if (fsActive) return;
   if (standby) leaveStandby();  // im Standby liefe der Effekt unsichtbar (die Hauptschleife zeichnet ihn nicht)
+  // Steam-Spielbild freigeben (beides zusammen liesse kaum Speicher fuers WLAN), nach fsExit neu holen
+  gmRelease();
   fsCur = (uint8_t *)malloc(FS_W * FS_H);
   fsPrev = (uint8_t *)malloc(FS_W * FS_H);
   if (!fsCur || !fsPrev) {
@@ -495,6 +497,7 @@ void fsExit() {
   fsCur = fsPrev = nullptr;
   prefs.putInt("fx", fsPreset);
   fullRedraw();
+  gmRefetch();
 }
 
 // F-Zeile der Bridge: "F <160 Wellenform> <32 Baender>", Zeichen = '0' + Wert

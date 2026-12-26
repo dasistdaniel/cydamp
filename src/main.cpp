@@ -1416,6 +1416,8 @@ void updateVis() {
   sprVis.pushSprite(VIS_X, VIS_Y);
 }
 
+bool gmRelease();  // gamescreen.h: Speicher des Spielbilds fuer die Vollbild-Visualisierung freigeben
+void gmRefetch();
 #include "fullvis.h"
 
 // ---------------- Songtexte und Wetter (von der Bridge) ----------------
@@ -1926,6 +1928,7 @@ void npUpdate() {
 }
 
 #include "btmenu.h"
+#include "gamescreen.h"
 
 // ---------------- Titel-Laufschrift ----------------
 char scrollText[200];
@@ -2081,6 +2084,16 @@ void handleTouch() {
       T.down = true;
       T.tgt = TG_NONE;
       leaveStandby();
+    }
+    if (!pressed) T.down = false;
+    return;
+  }
+  if (gmShow) {
+    // Spielbild: Tipp wechselt zum Player, loest dort aber nichts aus
+    if (pressed && !T.down) {
+      T.down = true;
+      T.tgt = TG_NONE;
+      gmExit();
     }
     if (!pressed) T.down = false;
     return;
@@ -2330,6 +2343,11 @@ void selectSkin(int i) {
 }
 
 void fullRedraw() {
+  if (gmShow) {  // z.B. Skin per App gewechselt: Player zeigen, nach GM_IDLE_MS wieder das Spielbild
+    gmShow = false;
+    free(gmStrip);
+    gmStrip = nullptr;
+  }
   if (standby) {  // z.B. Vollbild beendet oder Skin gewechselt per App, waehrend der CYD schlaeft
     drawStandby(true);
     needPlaylist = true;  // beim Aufwachen
@@ -2392,6 +2410,7 @@ void enterRemote() {
   if (!coverBuf) coverBuf = (uint16_t *)malloc(COVER_W * COVER_H * 2);
   remoteMode = true;
   hostSend("cover");  // Cover neu anfordern (z.B. nach Neustart des CYD)
+  hostSend("game");   // ebenso das Spielbild, falls ein Steam-Spiel laeuft
   kbps = 0;
   khz = 0;
   setTitle("Fernsteuerung aktiv - warte auf Player...");
@@ -2406,6 +2425,7 @@ void leaveRemote() {
   coverExpect = 0;
   free(coverBuf);
   coverBuf = nullptr;
+  gmDrop();
   pstate = ST_STOP;
   posSec = 0;
   durSec = 0;
@@ -2562,6 +2582,7 @@ void handleHostLine(char *l) {
                   btChosen ? 1 : 0, btTarget, btSearchPaused ? -btState() : btState(), fsActive ? 1 : 0,
                   npFull ? 1 : 0, npLyrFull ? 1 : 0, btMenu ? 1 : 0, standby ? 1 : 0, shuffleOn ? 1 : 0,
                   repeatOn ? 1 : 0, remoteLoop, ESP.getFreeHeap());
+    host.printf("\tgm=%d\tgmv=%d", gmShow ? 1 : 0, gmValid ? 1 : 0);
     host.printf("\twifi=%d\twid=%s\tip=%s\twssid=%s\n", netState(), netOn ? netId : "",
                 netState() >= 2 ? WiFi.localIP().toString().c_str() : "", netSsid);
     return;
@@ -2695,6 +2716,12 @@ void handleHostLine(char *l) {
     }
     return;
   }
+  // "D <bytes>" danach <bytes> JPEG: Bild des laufenden Steam-Spiels; bytes=0 -> kein Spiel
+  if (l[0] == 'D' && l[1] == ' ') {
+    lastHostMsg = millis();
+    gmReceive(atoi(l + 2));
+    return;
+  }
   // "P\t<aktiv>\t<Name>\t<P|A|S>\t<Titel>\t<Name>\t..."
   if (l[0] == 'P' && l[1] == '\t') {
     lastHostMsg = millis();
@@ -2737,6 +2764,12 @@ static void feedSerial(const uint8_t *p, size_t n) {
   static char buf[400];
   static int len = 0;
   while (n) {
+    if (gmExpect) {
+      size_t k = gmFeed(p, n);
+      p += k;
+      n -= k;
+      continue;
+    }
     if (coverExpect) {
       size_t k = min(n, coverExpect - coverGot);
       memcpy((uint8_t *)coverBuf + coverGot, p, k);
@@ -2770,6 +2803,7 @@ void pollSerial() {
     coverExpect = 0;  // Uebertragung abgebrochen - Rest wird als Zeilen verworfen
     coverVer++;
   }
+  if (gmExpect && millis() - gmStartAt > 5000) gmExpect = 0;  // Spielbild abgebrochen (bleibt ungueltig)
   int avail;
   while ((avail = Serial.available()) > 0) {
     size_t got = Serial.read(in, min((size_t)avail, sizeof(in)));
@@ -2880,7 +2914,8 @@ void loop() {
     float p = remotePos + (now - remotePosAt) / 1000.0f;
     posSec = (durSec > 0) ? min(p, (float)durSec) : p;
   }
-  if (pstate == ST_PLAY || T.down || btMenu) lastActive = now;  // im Menue kein Standby
+  if (pstate == ST_PLAY || T.down || btMenu || gmValid) lastActive = now;  // im Menue und beim Spielen kein Standby
+  if (T.down) gmTouchAt = now;
   if (!standby && now - lastActive > STANDBY_MS) enterStandby();
   static uint8_t sbLastState = ST_STOP;
   uint8_t sbState = pstate;
@@ -2888,6 +2923,19 @@ void loop() {
   sbLastState = sbState;
   if (startedPlaying && !remoteMode) btSearchAgain();  // Play: Lautsprecher wieder suchen
   btSearchTick(btMenu);                                // im Audio-Menue immer suchen
+  // Spielbild: ein anderes Vollbild (per App oder Halten) hat uebernommen bzw. das Spiel ist beendet
+  if (gmShow && (standby || npFull || fsActive || btMenu || eggActive)) gmShow = false;
+  if (gmShow && !gmValid && !gmExpect) gmExit();
+  // nach GM_IDLE_MS ohne Beruehrung zurueck zum Spielbild (nicht aus Visualisierung, Audio-Menue, Spielerei)
+  if (!gmShow && gmValid && remoteMode && !standby && !fsActive && !btMenu && !eggActive && !T.down &&
+      now - gmTouchAt > GM_IDLE_MS) {
+    npFull = false;
+    gmEnter();
+  }
+  if (gmShow) {
+    gmUpdate();
+    return;
+  }
   if (standby) {
     if (startedPlaying) leaveStandby();  // Musik geht los -> aufwachen
     else {

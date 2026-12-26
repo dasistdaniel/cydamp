@@ -35,6 +35,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cydplat  # noqa: E402  (Ordner, Steuer-Socket - Linux/Windows)
 import screenshot  # noqa: E402  (PNG-Erzeugung + Anfrage-Datei, gleiches Verzeichnis)
 import spotify_api  # noqa: E402  (Spotify Web API: Wiedergabe auf anderen Geraeten, z.B. Echo)
+import steamgame  # noqa: E402  (laufendes Steam-Spiel -> Vollbild am CYD)
 
 IS_WIN = cydplat.IS_WIN
 if IS_WIN:
@@ -75,7 +76,7 @@ FFT_N = 2048
 
 # Einstellungen der Bridge (setzt die Companion-App, tools/cydamp_tray.py); gelten sofort, ohne Neustart
 CONFIG_FILE = os.path.join(spotify_api.CONF_DIR, "config.json")
-CONFIG_DEFAULTS = dict(player="spotify,%any", weather_loc="", lyrics=True, spotify_api=True, wlan_id="", wlan_key="", wlan_ip="")
+CONFIG_DEFAULTS = dict(player="spotify,%any", weather_loc="", lyrics=True, steam=True, spotify_api=True, wlan_id="", wlan_key="", wlan_ip="")
 WLAN_TCP, WLAN_UDP = 4210, 4211  # siehe src/netlink.h
 CFG_POLL_S = 5  # so oft die Einstellungen des CYD abfragen (er kann sie auch per Touch aendern)
 
@@ -497,6 +498,8 @@ class Bridge:
         self.weather_loc = config["weather_loc"]
         self.last_art = None  # zuletzt gesendetes Cover
         self.icons = SiteIcons()
+        self.game = (0, "", None)  # laufendes Steam-Spiel: ID, Name, JPEG
+        self.game_resend = threading.Event()  # CYD will das Spielbild (neu) haben
         self.art_fails = 0
         self.scr_path = None  # laufender Screenshot: Zieldatei
         self.scr_need = 0
@@ -548,6 +551,9 @@ class Bridge:
             head, _, px = data.partition(b"\n")
             m["cover"] = px if len(px) == COVER * COVER * 2 else None
             m["cover_ver"] = m.get("cover_ver", 0) + 1
+            return
+        if k == b"D ":
+            m["game"] = data.partition(b"\n")[2] or None
             return
         line = data.rstrip(b"\n").decode("cp437", "replace")
         if k == b"T\t":
@@ -710,6 +716,8 @@ class Bridge:
             self.sink_set(self.vol if self.vol >= 0 else 50, int(arg))
         elif name == "cover":
             self.last_art = None  # CYD will das Cover (neu) haben
+        elif name == "game":
+            self.game_resend.set()
         elif name == "player":
             i = int(arg)
             if 0 <= i < len(self.players):
@@ -1184,6 +1192,31 @@ class Bridge:
             self.weather_wake.wait(wait)  # neuer Ort aus der App: sofort neu holen
             self.weather_wake.clear()
 
+    # ---------- Steam-Spiel: Vollbild am CYD ----------
+    def game_loop(self):
+        """Alle 3 s nachsehen, ob ein Steam-Spiel laeuft; bei Wechsel "D <n>" + JPEG bzw. "D 0" schicken."""
+        while self.alive:
+            try:
+                aid = steamgame.running_appid() if self.config.get("steam", True) else 0
+                if aid != self.game[0]:
+                    jpg, name = None, ""
+                    if aid:
+                        name = steamgame.game_name(aid) or "App %d" % aid
+                        img = steamgame.build_image(aid)
+                        jpg = steamgame.to_jpeg(img) if img is not None else None
+                        print("Steam-Spiel: %s (%d), Bild: %s" % (name, aid, "%d Bytes" % len(jpg) if jpg else "keins"))
+                    elif self.game[0]:
+                        print("Steam-Spiel beendet")
+                    self.game = (aid, name, jpg)
+                    self.game_resend.set()
+                if self.game_resend.is_set():
+                    self.game_resend.clear()
+                    jpg = self.game[2]
+                    self.send(b"D %d\n" % len(jpg) + jpg if jpg else b"D 0\n")
+            except Exception as e:  # z.B. CDN nicht erreichbar - der Rest der Bridge laeuft weiter
+                print("Steam-Fehler:", e, file=sys.stderr)
+            self.game_resend.wait(3)
+
     # ---------- Steuer-Socket fuer die Companion-App ----------
     def apply_config(self, changes):
         """Einstellungen der Bridge aendern, speichern und sofort anwenden."""
@@ -1195,6 +1228,8 @@ class Bridge:
         if "weather_loc" in changes:
             self.weather_loc = self.config["weather_loc"]
             self.weather_wake.set()
+        if "steam" in changes:
+            self.game_resend.set()
         if "spotify_api" in changes:
             self.start_api(self.config["spotify_api"])
         self.poke.set()
@@ -1222,7 +1257,7 @@ class Bridge:
             players=[self.friendly(p) for p in self.players], track=track, volume=self.vol,
             cyd=self.cyd_cfg, cyd_age=round(time.time() - self.cyd_cfg_at, 1) if self.cyd_cfg_at else None,
             config=public_config(self.config), link="wlan" if self.wlan else "usb", api_logged_in=bool(self.api.tok and self.api.tok.get("refresh_token")),
-            api_active=self.api.ok, weather=self.weather_text,
+            api_active=self.api.ok, weather=self.weather_text, game=self.game[1],
         )
 
     def handle_ctl(self, req):
@@ -1298,6 +1333,7 @@ class Bridge:
         threading.Thread(target=self.vis_loop, daemon=True).start()
         threading.Thread(target=self.lyrics_loop, daemon=True).start()
         threading.Thread(target=self.weather_loop, daemon=True).start()
+        threading.Thread(target=self.game_loop, daemon=True).start()
         if ctl:
             threading.Thread(target=ctl_server, args=(self.handle_ctl, lambda: self.alive), daemon=True).start()
         if self.api.ok:

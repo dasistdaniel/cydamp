@@ -541,6 +541,9 @@ class Settings(QWidget):
         self.lyrics = QCheckBox("Songtexte anzeigen (lrclib.net)")
         self.lyrics.toggled.connect(lambda on: self.config(lyrics=on))
         f.addRow("", self.lyrics)
+        self.steam = QCheckBox("Laufendes Steam-Spiel als Vollbild zeigen")
+        self.steam.toggled.connect(lambda on: self.config(steam=on))
+        f.addRow("", self.steam)
         box = QGroupBox("Spotify Web API")
         b = QVBoxLayout(box)
         self.api = QCheckBox("Nutzen (zeigt Wiedergabe auf anderen Geräten, z.B. Echo)")
@@ -755,7 +758,7 @@ class Settings(QWidget):
             self.bt_target.setText("Lautsprecher: " + (cyd.get("bttgt") or "(noch keiner gekoppelt)"))
         if cfg and cfg != self.synced_cfg:
             self.synced_cfg = cfg
-            for wdg in (self.player, self.weather, self.lyrics, self.api):
+            for wdg in (self.player, self.weather, self.lyrics, self.steam, self.api):
                 wdg.blockSignals(True)
             i = self.player.findData(cfg.get("player"))
             if i >= 0:
@@ -765,8 +768,9 @@ class Settings(QWidget):
             if not self.weather.hasFocus():
                 self.weather.setText(cfg.get("weather_loc", ""))
             self.lyrics.setChecked(bool(cfg.get("lyrics")))
+            self.steam.setChecked(cfg.get("steam", True) is not False)
             self.api.setChecked(bool(cfg.get("spotify_api")))
-            for wdg in (self.player, self.weather, self.lyrics, self.api):
+            for wdg in (self.player, self.weather, self.lyrics, self.steam, self.api):
                 wdg.blockSignals(False)
         self.weather_now.setText(st.get("weather") or "")
         usb = online and st.get("link") == "usb"

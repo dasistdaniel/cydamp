@@ -26,6 +26,9 @@ Am Gerät wirken die Farben heller.</sub>
   pausiert nach 60 s und läuft per Play oder im Menü weiter.
 - **Fernsteuerung (Linux):** Titel, Cover, Spektrum, Liedtext und Wetter kommen vom PC; die Knöpfe am CYD
   steuern den Player.
+- **Steam-Spiel als Vollbild:** Läuft ein Steam-Spiel, zeigt der CYD dessen Bibliotheksbild mit Logo. Spielt
+  Musik, liegt unten eine Leiste mit Titel und Zeit darüber. Tippen öffnet den Player, nach 15 s ohne
+  Berührung kommt das Spielbild zurück.
 
 ## Hardware
 

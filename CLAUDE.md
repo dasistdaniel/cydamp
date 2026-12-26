@@ -19,8 +19,9 @@ Windows. Überblick für Menschen: `README.md`. Code-Kommentare und Texte sind d
 
 ## Aufbau
 
-- `src/main.cpp` – Firmware (PlatformIO, TFT_eSPI, ESP8266Audio, ESP32-A2DP). `btout.h`/`btmenu.h`
-  Bluetooth-Ausgabe und -Menü, `fullvis.h` Vollbild-Visualisierungen, `netlink.h` WLAN-Verbindung zur Bridge
+- `src/main.cpp` – Firmware (PlatformIO, TFT_eSPI, ESP8266Audio, ESP32-A2DP, TJpg_Decoder). `btout.h`/`btmenu.h`
+  Bluetooth-Ausgabe und -Menü, `fullvis.h` Vollbild-Visualisierungen, `gamescreen.h` Steam-Spielbild (JPEG,
+  nach 15 s ohne Berührung, Tippen → Player, Musik-Leiste unten), `netlink.h` WLAN-Verbindung zur Bridge
   (alle Ausgaben an die Bridge über `host.print…`, nicht `Serial.print…`: `host` antwortet dorthin, wo zuletzt
   Daten herkamen).
 - `tools/skin2c.py` – wandelt `.wsz` beim Build in `src/skins_gen.h` (Hook `tools/pio_skins.py`).
@@ -28,6 +29,9 @@ Windows. Überblick für Menschen: `README.md`. Code-Kommentare und Texte sind d
   der App. Fehlt `mpris:artUrl`, holt `SiteIcons` das Symbol der Seite aus `xesam:url` (Hintergrund-Thread,
   Ergebnis je Seite gemerkt, SVG über `resvg-py`). Texte an den CYD gehen durch `clean()`/`to_cp437()`
   (Gedankenstriche, typografische Anführungszeichen, Akzente → CP437).
+- `tools/steamgame.py` – laufendes Steam-Spiel (Linux: `SteamAppId` in `/proc/*/environ`, Windows:
+  `HKCU\Software\Valve\Steam\RunningAppID`) und daraus das Vollbild (Bibliotheks-Hero + Logo aus
+  `appcache/librarycache`, sonst Steam-CDN; JPEG ≤ 30 KB). Bridge: `game_loop`, Einstellung `steam`.
 - `tools/cydamp_tray.py` – Tray-App (PySide6) mit integrierter Bridge, Einstellungen, Live-Bildschirm.
   Start: `uv run --script tools/cydamp_tray.py [--show | --sim]`; Abhängigkeiten im PEP-723-Kopf (Windows-Pakete
   mit `sys_platform`-Bedingung).
@@ -60,14 +64,15 @@ weiter, wenn ein Teil scheitert. Unter `uvw` (Autostart) hängt stdout am NUL-Ge
 PC → CYD: `H` Lebenszeichen · `T\tStatus\tArtist\tTitel\tPos\tLänge\tVol\tShuffle\tLoop\tBal` · `I\tSchlüssel\tWert…`
 (Infos) · `P\tAktiv\tName\tP|A|S\tTitel…` (Playerliste) · `L` bzw. `L\tvorige\taktuelle\tnächste` (Liedtext) ·
 `E\tTemp\tCode\tText\tMin\tMax\tOrt` (Wetter) · `V <25 Balken> <50 Welle>` (Zeichen '0'+Wert) · `F …` (Vollbild-Daten)
-· `C w h n` + n Bytes RGB565 big endian (Cover 112×112) · `Z unix utc-offset` (Uhr) · `S` Screenshot ·
+· `C w h n` + n Bytes RGB565 big endian (Cover 112×112) · `D n` + n Bytes JPEG (Steam-Spielbild 320×240,
+baseline), `D 0` kein Spiel · `Z unix utc-offset` (Uhr) · `S` Screenshot ·
 `Q` Einstellungen abfragen (Antwort `#cfg\tschluessel=wert…`) · `W 0|1` Playlist/Cover · `K n` Skin · `M n` Vis,
 `M 3 [n]` Vollbild · `N 0|1|2` Now-Playing · `Y 1` Standby · `B 0|1|-` Audio-Ausgabe · `X` Diagnose ·
 `U x y` / `U` virtueller Touch (drücken/ziehen, loslassen) · `J\tSSID\tPasswort\tSchlüssel` WLAN einrichten,
 `J` vergessen (samt allen Schlüsseln) · `G <Schlüssel>` App anmelden, Antwort `#paired` (beides nur über USB
 angenommen).
 
-`#cfg` enthält auch `wifi=0|1|2|3` (aus, verbindet, im WLAN, Bridge per WLAN), `wid` (Kennung), `ip`, `wssid`.
+`#cfg` enthält auch `gm`/`gmv` (Spielbild sichtbar/vorhanden), `wifi=0|1|2|3` (aus, verbindet, im WLAN, Bridge per WLAN), `wid` (Kennung), `ip`, `wssid`.
 
 WLAN: Der CYD schickt alle 2 s per UDP-Broadcast an Port 4211 `CYDAMP <wid> 4210 <belegt>`. Die Bridge verbindet
 per TCP auf 4210, erste Zeile `A <Schlüssel>`, Antwort `#ok` (sonst `#denied`); danach dasselbe Protokoll wie
@@ -80,7 +85,7 @@ Fehlende NVS-Schlüssel nie mit `prefs.getString` lesen (loggt einen Fehler mitt
 `netPref` bzw. `prefs.isKey`.
 
 CYD → PC: `!befehl` (play, playpause, stop, next, prev, seek S, vol N, bal N, shuffle On|Off,
-loop None|Playlist|Track, player I, cover, fs) · `#cfg\t…` · `#…` Diagnose · `SCR` + 320×240×2 Bytes Screenshot.
+loop None|Playlist|Track, player I, cover, game, fs) · `#cfg\t…` · `#…` Diagnose · `SCR` + 320×240×2 Bytes Screenshot.
 
 Steuer-Socket der App (eine JSON-Zeile hin/zurück): `state`, `cyd` (`line` an den CYD), `media`, `config`,
 `screenshot`, `simshot` (simuliertes Bild als PNG), `release`/`resume` (Port fürs Flashen), `restart`,

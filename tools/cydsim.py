@@ -1143,6 +1143,38 @@ class CydSim:
             cv.text(l, 160, 110 + i * 12)
         cv.datum = "TL"
 
+    # ---- Spielbild (gamescreen.h) ----
+    def draw_game(self, jpg):
+        import io
+        from PIL import Image  # nur hier gebraucht (die App hat Pillow ohnehin)
+        cv = self.cv
+        img = np.asarray(Image.open(io.BytesIO(jpg)).convert("RGB").resize((W, H)), dtype=np.uint16)
+        fb = ((img[..., 0] >> 3) << 11) | ((img[..., 1] >> 2) << 5) | (img[..., 2] >> 3)
+        music = self.pstate == ST_PLAY and self.last_track
+        if music:
+            fb[H - 20:] = (fb[H - 20:] >> 2) & 0x39E7
+        cv.fb[:] = fb
+        if not music:
+            return
+        y = H - 20
+        cv.hline(0, y, W, RGB(0, 120, 0))
+        pos, dur = int(self.pos), int(self.dur)
+        tm = "%d:%02d / %d:%02d" % (pos // 60, pos % 60, dur // 60, dur % 60) if dur > 0 else "%d:%02d" % (pos // 60, pos % 60)
+        t = self.last_track.encode("cp437", "replace")
+        f2 = all(32 <= c <= 126 for c in t)
+        cv.font, cv.size, cv.datum = 2 if f2 else 1, 1, "TL"
+        maxw = W - 6 - 96 - 6
+        if cv.width(t) > maxw:
+            while t and cv.width(t + b"..") > maxw:
+                t = t[:-1]
+            t += b".."
+        cv.color(self.LCD)
+        cv.text(t, 6, y + (3 if f2 else 7))
+        cv.font, cv.datum = 2, "TR"
+        cv.color(self.INFO_LAB)
+        cv.text(tm, W - 6, y + 3)
+        cv.datum = "TL"
+
     def render(self, cfg, mirror, now=None):
         """Ein Bild (240 x 320, RGB565) aus Einstellungen und gespiegelten Daten."""
         self.update_state(cfg, mirror, now or time.time())
@@ -1155,6 +1187,8 @@ class CydSim:
         elif cfg.get("fs") == "1":
             self.draw_note("VOLLBILD", ["Effekt: " + (names[fx] if 0 <= fx < len(names) else "?"),
                                         "(Vollbild-Effekte werden nicht simuliert)"])
+        elif cfg.get("gm") == "1" and mirror.get("game"):
+            self.draw_game(mirror["game"])
         elif cfg.get("np") == "1":
             self.draw_np()
         else:
