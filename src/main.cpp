@@ -2275,6 +2275,11 @@ void selectSkin(int i) {
 }
 
 void fullRedraw() {
+  if (standby) {  // z.B. Vollbild beendet oder Skin gewechselt per App, waehrend der CYD schlaeft
+    drawStandby(true);
+    needPlaylist = true;  // beim Aufwachen
+    return;
+  }
   drawSkin();
   setPlaylistTitle();
   drawVolume(volume);

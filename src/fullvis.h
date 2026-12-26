@@ -52,6 +52,8 @@ static inline uint16_t *fsRgbRow(int y) {
 }
 
 void fullRedraw();
+extern bool standby;
+void leaveStandby();
 
 // ---------- Hilfen ----------
 static inline uint16_t fsSwap(uint16_t c) { return (c << 8) | (c >> 8); }
@@ -458,6 +460,7 @@ static void fsPush() {
 // ---------- Ein/Aus ----------
 void fsEnter() {
   if (fsActive) return;
+  if (standby) leaveStandby();  // im Standby liefe der Effekt unsichtbar (die Hauptschleife zeichnet ihn nicht)
   fsCur = (uint8_t *)malloc(FS_W * FS_H);
   fsPrev = (uint8_t *)malloc(FS_W * FS_H);
   if (!fsCur || !fsPrev) {
