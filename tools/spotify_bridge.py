@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["pyserial", "numpy", "pillow"]
+# dependencies = ["pyserial", "numpy", "pillow", "resvg-py"]
 # ///
 """CYDamp-Bridge: macht den CYD zur Winamp-Fernbedienung fuer Spotify (oder jeden MPRIS-Player).
 
@@ -10,6 +10,7 @@ Braucht unter Linux: playerctl, pactl und parec (pipewire-pulse) fuers Spektrum.
 Unter Windows: Media-Sessions, Core Audio und WASAPI-Loopback (tools/media_win.py, Pakete siehe dort).
 """
 import argparse
+import html.parser
 import io
 import json
 import os
@@ -22,6 +23,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
 
@@ -55,6 +57,7 @@ FIELDS = [
     "{{xesam:albumArtist}}",
     "{{xesam:trackNumber}}",
     "{{xesam:genre}}",
+    "{{xesam:url}}",  # Seitenadresse (Browser) - fuers Ersatz-Cover, wenn die Seite kein Bild meldet
 ]
 NFIELDS = len(FIELDS)
 SEP, END = "\x1f", "\x1e"  # Feld- und Satzende (Titel koennen Tabs und Zeilenumbrueche enthalten)
@@ -219,6 +222,137 @@ class ParecSource:
         self.proc.kill()
 
 
+# Zeichen, die der CYD-Zeichensatz (CP437) nicht hat, lesbar ersetzen statt als "?"
+_CP437_SUBST = str.maketrans({"\u2014": "-", "\u2013": "-", "\u2012": "-", "\u2010": "-", "\u2212": "-",
+                              "\u2018": "'", "\u2019": "'", "\u201a": "'", "\u201c": '"', "\u201d": '"',
+                              "\u201e": '"', "\u2026": "...", "\u00b4": "'", "\u2022": "\u2219"})
+
+
+def to_cp437(s):
+    s = s.translate(_CP437_SUBST)
+    out = []
+    for c in s:
+        try:
+            c.encode("cp437")
+        except UnicodeEncodeError:  # z.B. "č" -> "c": Akzent weg, Grundbuchstabe bleibt
+            c = "".join(x for x in unicodedata.normalize("NFKD", c) if not unicodedata.combining(x)) or c
+        out.append(c)
+    return "".join(out)
+
+
+class _IconFinder(html.parser.HTMLParser):
+    """Sammelt Bild-Kandidaten aus dem <head> einer Seite: <link rel="...icon..."> und og:image."""
+
+    def __init__(self):
+        super().__init__()
+        self.found = []  # (Rang, Adresse) - kleiner ist besser
+
+    def handle_starttag(self, tag, attrs):
+        a = dict((k.lower(), v or "") for k, v in attrs)
+        if tag == "link" and "icon" in a.get("rel", "").lower() and a.get("href"):
+            rel, href = a["rel"].lower(), a["href"]
+            svg = href.lower().split("?")[0].endswith(".svg") or "svg" in a.get("type", "")
+            sizes = [int(x) for x in re.findall(r"(\d+)x\d+", a.get("sizes", ""))]
+            size = 256 if svg else max(sizes) if sizes else (180 if "apple-touch" in rel else 32)  # SVG: beliebig scharf
+            self.found.append((0 if size >= 96 else 2, -size, href))
+        elif tag == "meta" and a.get("property", a.get("name", "")).lower() in ("og:image", "twitter:image") and a.get("content"):
+            self.found.append((1, 0, a["content"]))
+
+
+class SiteIcons:
+    """Ersatz-Cover fuer Browser-Wiedergaben ohne Bild: Symbol der Webseite (Apple-Touch-Icon, grosses Favicon,
+    og:image, sonst /favicon.ico). Laedt im Hintergrund, merkt sich das Ergebnis je Seite (auch "keins") und
+    legt ein fertiges 112x112-Bild in den Cache-Ordner. get() liefert sofort: file://-Adresse oder ""."""
+
+    DIR = os.path.join(cydplat.CACHE_DIR, "siteicons")
+    UA = "Mozilla/5.0 (X11; Linux x86_64) CYDamp"
+
+    def __init__(self):
+        self.known = dict()  # Seite -> file://-Adresse oder "" (keins gefunden)
+        self.busy = set()
+
+    @staticmethod
+    def site(url):
+        u = urllib.parse.urlsplit(url)
+        return "%s://%s" % (u.scheme, u.netloc) if u.scheme in ("http", "https") and u.netloc else ""
+
+    def get(self, page_url, done):
+        site = self.site(page_url)
+        if not site:
+            return ""
+        if site in self.known:
+            return self.known[site]
+        if site not in self.busy:
+            self.busy.add(site)
+            threading.Thread(target=self.fetch, args=(site, page_url, done), daemon=True).start()
+        return ""
+
+    def fetch(self, site, page_url, done):
+        url = ""
+        try:
+            url = self.find(site, page_url)
+        except Exception as e:
+            print("Seiten-Symbol %s: %s" % (site, e), file=sys.stderr)
+        self.known[site] = url
+        self.busy.discard(site)
+        print("Seiten-Symbol %s: %s" % (site, "gefunden" if url else "keins"))
+        if url:
+            done()  # Status-Schleife schickt das Bild gleich
+
+    def open(self, url, limit):
+        req = urllib.request.Request(url, headers={"User-Agent": self.UA})
+        with urllib.request.urlopen(req, timeout=4) as r:
+            return r.read(limit), r.geturl()
+
+    def find(self, site, page_url):
+        cands = []
+        try:
+            raw, base = self.open(page_url, 400_000)
+            p = _IconFinder()
+            p.feed(raw.decode("utf-8", "replace"))
+            cands = [urllib.parse.urljoin(base, h) for _, _, h in sorted(p.found)]
+        except Exception as e:
+            print("Seiten-Symbol: Seite nicht lesbar (%s)" % e, file=sys.stderr)
+        cands.append(site + "/favicon.ico")
+        for c in dict.fromkeys(cands):  # Reihenfolge behalten, doppelte weg
+            try:
+                data, _ = self.open(c, 2_000_000)
+                img = self.square(self.decode(data))
+            except Exception:
+                continue
+            os.makedirs(self.DIR, exist_ok=True)
+            path = os.path.join(self.DIR, re.sub(r"[^a-z0-9.-]", "_", site.split("://", 1)[1].lower()) + ".png")
+            img.save(path)
+            return "file://" + path
+        return ""
+
+    @staticmethod
+    def decode(data):
+        """Bilddaten -> PIL-Bild; SVG ueber resvg (eigenstaendig, ohne Systembibliotheken, auch unter Windows)."""
+        head = data[:512].lstrip().lower()
+        if head.startswith(b"<?xml") or head.startswith(b"<svg") or b"<svg" in head:
+            import resvg_py
+            png = resvg_py.svg_to_bytes(svg_string=data.decode("utf-8", "replace"), width=COVER, height=COVER)
+            data = bytes(png)
+        return Image.open(io.BytesIO(data))
+
+    @staticmethod
+    def square(img):
+        """Fertiges COVERxCOVER-Bild. Grosse Bilder zuschneiden; kleine Symbole nicht verwaschen hochrechnen,
+        sondern ganzzahlig vergroessern (scharfe Pixel) und auf ihre Randfarbe mittig setzen."""
+        img = img.convert("RGBA")  # .ico: PIL nimmt von selbst die groesste Fassung
+        if min(img.size) >= COVER * 0.8:
+            bg = Image.new("RGBA", img.size, (0, 0, 0, 255))
+            return ImageOps.fit(Image.alpha_composite(bg, img).convert("RGB"), (COVER, COVER), Image.LANCZOS)
+        k = max(1, (COVER * 3 // 4) // max(img.size))
+        icon = img.resize((img.width * k, img.height * k), Image.NEAREST)
+        px = [img.getpixel((x, y)) for x, y in ((0, 0), (img.width - 1, 0), (0, img.height - 1), (img.width - 1, img.height - 1))]
+        edge = max(set(px), key=px.count)
+        bg = Image.new("RGBA", (COVER, COVER), edge[:3] + (255,) if edge[3] > 128 else (0, 0, 0, 255))
+        bg.alpha_composite(icon, ((COVER - icon.width) // 2, (COVER - icon.height) // 2))
+        return bg.convert("RGB")
+
+
 class NetPort:
     """Verhaelt sich wie serial.Serial (read/write/close), spricht aber per TCP mit dem CYD im WLAN.
     Erste Zeile ist die Anmeldung "A <Schluessel>", der CYD antwortet "#ok"."""
@@ -362,6 +496,7 @@ class Bridge:
             print("Spotify Web API:", "angemeldet" if self.api.ok else "nicht angemeldet (optional, --spotify-login)")
         self.weather_loc = config["weather_loc"]
         self.last_art = None  # zuletzt gesendetes Cover
+        self.icons = SiteIcons()
         self.art_fails = 0
         self.scr_path = None  # laufender Screenshot: Zieldatei
         self.scr_need = 0
@@ -777,7 +912,7 @@ class Bridge:
     @staticmethod
     def clean(s, n=70):
         s = "".join(" " if ord(c) < 32 else c for c in s).strip()[:n]
-        return s
+        return to_cp437(s)
 
     def status_loop(self):
         last_hello = 0
@@ -829,7 +964,9 @@ class Bridge:
                 art = ""
             else:
                 status, artist, title, pos, length, vol, shuf, loop = f[:8]
-                art, album, album_artist, track_no, genre = f[8:]
+                art, album, album_artist, track_no, genre = f[8:13]
+                if not art.strip() and len(f) > 13:
+                    art = self.icons.get(f[13].strip(), self.poke.set)  # Symbol der Webseite statt Fragezeichen
                 to_s = lambda v: "%.1f" % (int(v) / 1e6) if v.strip().isdigit() else "0"
                 shuf_i = "1" if shuf.lower() == "true" else "0" if shuf.lower() == "false" else ""
                 fields = [status, self.clean(artist), self.clean(title), to_s(pos), to_s(length), "", shuf_i, loop]

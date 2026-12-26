@@ -2,7 +2,7 @@
 # /// script
 # requires-python = ">=3.10"
 # dependencies = [
-#   "PySide6", "pyserial", "numpy", "pillow",
+#   "PySide6", "pyserial", "numpy", "pillow", "resvg-py",
 #   "winrt-runtime; sys_platform == 'win32'",
 #   "winrt-Windows.Foundation; sys_platform == 'win32'",
 #   "winrt-Windows.Foundation.Collections; sys_platform == 'win32'",

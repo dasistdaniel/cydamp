@@ -25,7 +25,9 @@ Windows. Überblick für Menschen: `README.md`. Code-Kommentare und Texte sind d
   Daten herkamen).
 - `tools/skin2c.py` – wandelt `.wsz` beim Build in `src/skins_gen.h` (Hook `tools/pio_skins.py`).
 - `tools/spotify_bridge.py` – Bridge PC ↔ CYD (Player, Cover, Spektrum, Liedtext, Wetter). Läuft allein oder in
-  der App.
+  der App. Fehlt `mpris:artUrl`, holt `SiteIcons` das Symbol der Seite aus `xesam:url` (Hintergrund-Thread,
+  Ergebnis je Seite gemerkt, SVG über `resvg-py`). Texte an den CYD gehen durch `clean()`/`to_cp437()`
+  (Gedankenstriche, typografische Anführungszeichen, Akzente → CP437).
 - `tools/cydamp_tray.py` – Tray-App (PySide6) mit integrierter Bridge, Einstellungen, Live-Bildschirm.
   Start: `uv run --script tools/cydamp_tray.py [--show | --sim]`; Abhängigkeiten im PEP-723-Kopf (Windows-Pakete
   mit `sys_platform`-Bedingung).

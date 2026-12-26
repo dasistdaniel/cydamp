@@ -64,6 +64,10 @@ uv run --script tools/cydamp_tray.py
 - **Live-Bildschirm:** zeichnet nach, was der CYD gerade zeigt (ohne Vollbild-Effekte); Klicks wirken
   wie Fingertipps am Gerät. Öffnen per Doppelklick aufs Tray-Icon oder mit `--sim`.
 - optionale Spotify-Web-API-Anmeldung (eigene Client-ID, PKCE) für Cover und Infos
+- **Ersatz-Cover:** meldet eine Webseite im Browser kein Bild (z. B. manche Webradios), zeigt der CYD das
+  Symbol der Seite (Apple-Touch-Icon, großes Favicon auch als SVG, og:image oder `favicon.ico`). Gespeichert
+  in `~/.cache/cydamp/siteicons` bzw. `%LOCALAPPDATA%\cydamp\siteicons`. Unter Windows nennen die
+  Media-Sitzungen keine Seitenadresse, dort gibt es das Ersatz-Cover nicht.
 
 **Linux:** braucht `playerctl`, `pactl` und `parec` (pipewire-pulse) für Player, Lautstärke und Spektrum.
 
