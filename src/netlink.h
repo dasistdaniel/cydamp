@@ -23,7 +23,10 @@ char netAuth[48];
 int netAuthLen = 0;
 bool netOn = false;      // WLAN eingerichtet und gestartet
 bool netViaTcp = false;  // Antworten an die WLAN-Bridge statt an USB
-char netKey[33];
+// Angemeldete Apps: bis zu NET_KEYS Schluessel (z.B. Linux und Windows auf demselben PC), neuester zuerst.
+// NVS: "wk0".."wk3" (aeltere Firmware hatte einen einzigen unter "wkey").
+#define NET_KEYS 4
+char netKeys[NET_KEYS][33];
 char netId[7];  // Kennung aus den letzten 3 Bytes der MAC
 char netSsid[33];
 
@@ -53,12 +56,52 @@ int netState() {
   return netClient.connected() ? 3 : 2;
 }
 
+void netLoadKeys() {
+  char k[4] = "wk0";
+  for (int i = 0; i < NET_KEYS; i++) {
+    k[2] = '0' + i;
+    netPref(k).toCharArray(netKeys[i], sizeof(netKeys[i]));
+  }
+  if (!netKeys[0][0] && prefs.isKey("wkey")) {  // von der Ein-Schluessel-Firmware uebernehmen
+    netPref("wkey").toCharArray(netKeys[0], sizeof(netKeys[0]));
+    prefs.putString("wk0", netKeys[0]);
+    prefs.remove("wkey");
+  }
+}
+
+void netSaveKeys() {
+  char k[4] = "wk0";
+  for (int i = 0; i < NET_KEYS; i++) {
+    k[2] = '0' + i;
+    if (netKeys[i][0]) prefs.putString(k, netKeys[i]);
+    else if (prefs.isKey(k)) prefs.remove(k);
+  }
+}
+
+// Schluessel einer App anmelden: nach vorn, der aelteste faellt bei mehr als NET_KEYS heraus
+void netAddKey(const char *key) {
+  if (!key || !key[0] || strlen(key) >= sizeof(netKeys[0])) return;
+  int at = NET_KEYS - 1;
+  for (int i = 0; i < NET_KEYS; i++)
+    if (!strcmp(netKeys[i], key)) at = i;
+  if (at == 0 && !strcmp(netKeys[0], key)) return;  // schon vorn - nichts schreiben (NVS schonen)
+  for (int i = at; i > 0; i--) strcpy(netKeys[i], netKeys[i - 1]);
+  strlcpy(netKeys[0], key, sizeof(netKeys[0]));
+  netSaveKeys();
+}
+
+bool netKeyOk(const char *key) {
+  for (int i = 0; i < NET_KEYS; i++)
+    if (netKeys[i][0] && !strcmp(netKeys[i], key)) return true;
+  return false;
+}
+
 void netStart() {
   if (netOn) return;
   String ssid = netPref("wssid"), pass = netPref("wpass");
-  netPref("wkey").toCharArray(netKey, sizeof(netKey));
+  netLoadKeys();
   ssid.toCharArray(netSsid, sizeof(netSsid));
-  if (!ssid.length() || !netKey[0]) return;
+  if (!ssid.length() || !netKeys[0][0]) return;
   uint8_t mac[6];
   WiFi.macAddress(mac);
   snprintf(netId, sizeof(netId), "%02x%02x%02x", mac[3], mac[4], mac[5]);
@@ -85,7 +128,8 @@ void netStop() {
   Serial.printf("WLAN aus (frei: %u)\n", ESP.getFreeHeap());
 }
 
-// "J\tSSID\tPasswort\tSchluessel" bzw. "J" (vergessen); nur ueber USB
+// "J\tSSID\tPasswort\tSchluessel" bzw. "J" (vergessen, auch alle Schluessel); nur ueber USB.
+// Andere angemeldete Apps bleiben beim Einrichten erhalten.
 void netConfigure(const char *args) {
   if (netViaTcp) return;
   String a = args ? args : "";
@@ -95,13 +139,16 @@ void netConfigure(const char *args) {
     prefs.remove("wssid");
     prefs.remove("wpass");
     prefs.remove("wkey");
+    memset(netKeys, 0, sizeof(netKeys));
+    netSaveKeys();
     netSsid[0] = 0;
     Serial.println("WLAN vergessen");
     return;
   }
   prefs.putString("wssid", a.substring(0, t1));
   prefs.putString("wpass", a.substring(t1 + 1, t2));
-  prefs.putString("wkey", a.substring(t2 + 1));
+  netLoadKeys();
+  netAddKey(a.substring(t2 + 1).c_str());
   netStart();
 }
 
@@ -169,7 +216,7 @@ void netPoll() {
         continue;
       }
       netAuth[netAuthLen] = 0;
-      if (netAuth[0] == 'A' && netAuth[1] == ' ' && !strcmp(netAuth + 2, netKey)) {
+      if (netAuth[0] == 'A' && netAuth[1] == ' ' && netKeyOk(netAuth + 2)) {
         netClient.stop();
         netClient = netPending;
         netClient.print("#ok\n");

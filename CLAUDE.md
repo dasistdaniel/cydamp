@@ -62,13 +62,16 @@ PC → CYD: `H` Lebenszeichen · `T\tStatus\tArtist\tTitel\tPos\tLänge\tVol\tSh
 `Q` Einstellungen abfragen (Antwort `#cfg\tschluessel=wert…`) · `W 0|1` Playlist/Cover · `K n` Skin · `M n` Vis,
 `M 3 [n]` Vollbild · `N 0|1|2` Now-Playing · `Y 1` Standby · `B 0|1|-` Audio-Ausgabe · `X` Diagnose ·
 `U x y` / `U` virtueller Touch (drücken/ziehen, loslassen) · `J\tSSID\tPasswort\tSchlüssel` WLAN einrichten,
-`J` vergessen (nur über USB angenommen).
+`J` vergessen (samt allen Schlüsseln) · `G <Schlüssel>` App anmelden, Antwort `#paired` (beides nur über USB
+angenommen).
 
 `#cfg` enthält auch `wifi=0|1|2|3` (aus, verbindet, im WLAN, Bridge per WLAN), `wid` (Kennung), `ip`, `wssid`.
 
 WLAN: Der CYD schickt alle 2 s per UDP-Broadcast an Port 4211 `CYDAMP <wid> 4210 <belegt>`. Die Bridge verbindet
 per TCP auf 4210, erste Zeile `A <Schlüssel>`, Antwort `#ok` (sonst `#denied`); danach dasselbe Protokoll wie
-über USB. Schlüssel und `wid` stehen in der App-Konfig (`wlan_key`, `wlan_id`); `wlan_key` nie ausgeben (die
+über USB. Der CYD merkt sich bis zu 4 Schlüssel (NVS `wk0`…`wk3`, neuester zuerst), damit z.B. Linux und
+Windows auf demselben PC beide per WLAN dürfen; die Bridge meldet ihren bei jeder USB-Verbindung mit `G` an
+(`Bridge.pair`) und übernimmt dabei die `wid`. Schlüssel und `wid` stehen in der App-Konfig (`wlan_key`, `wlan_id`); `wlan_key` nie ausgeben (die
 Bridge filtert ihn aus `state`). USB hat Vorrang, ohne USB sucht die App den CYD im WLAN (`Beacons`,
 `NetPort` in `spotify_bridge.py`). Bluetooth-Ausgabe schaltet das WLAN ab (`netStop` vor `btStartStack`).
 Fehlende NVS-Schlüssel nie mit `prefs.getString` lesen (loggt einen Fehler mitten in die Antwortzeile):

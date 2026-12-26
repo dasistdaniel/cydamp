@@ -92,8 +92,10 @@ Der CYD kann statt am PC an einem beliebigen USB-Netzteil hängen und die Daten 
    „Auf den CYD übertragen" klicken. Der CYD kann nur 2,4-GHz-Netze.
 2. CYD abziehen und an ein Netzteil stecken. Die App findet ihn nach ein paar Sekunden im WLAN.
 
-Das Passwort bleibt nur auf dem CYD gespeichert. Die App vergibt beim Einrichten einen zufälligen Schlüssel;
-nur wer ihn kennt, kann den CYD steuern. Der CYD meldet sich per UDP-Broadcast (Port 4211), die Verbindung
+Das Passwort bleibt nur auf dem CYD gespeichert. Jede App vergibt einen zufälligen Schlüssel und meldet ihn
+an, sobald der CYD per USB an diesem Rechner hängt; nur angemeldete Apps können ihn per WLAN steuern. Der CYD
+merkt sich bis zu vier, z. B. Linux und Windows auf demselben PC: einmal per USB anschließen genügt, eingerichtet
+wird das WLAN nur einmal. Der CYD meldet sich per UDP-Broadcast (Port 4211), die Verbindung
 läuft über TCP-Port 4210 im lokalen Netz. Unter Windows fragt die Firewall beim ersten Mal, ob Python im
 privaten Netz empfangen darf – das braucht die Suche.
 

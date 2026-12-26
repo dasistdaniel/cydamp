@@ -374,6 +374,7 @@ class Bridge:
         self.wlan = port.startswith("wlan:")
         self.wifi_scan = ("", 0.0)  # letzte Antwort der WLAN-Suche (Zeile, Zeitpunkt)
         self.wlan_pending = False  # WLAN gerade per USB eingerichtet: Kennung aus der naechsten #cfg merken
+        self.paired = False  # Schluessel dieser App beim CYD angemeldet (einmal je USB-Verbindung)
         if self.wlan:  # "wlan:IP:Port" - CYD im WLAN (siehe Beacons)
             host, tcp = port[5:].rsplit(":", 1)
             self.ser = NetPort(host, int(tcp), config.get("wlan_key", ""))
@@ -469,12 +470,29 @@ class Bridge:
                     if self.wlan_pending and wid:  # gerade eingerichtet: diesen CYD kuenftig im WLAN suchen
                         self.wlan_pending = False
                         self.apply_config(dict(wlan_id=wid))
+                    if not self.wlan and not self.paired:
+                        self.pair(wid)
                 elif line.startswith("#"):
                     print("CYD:", line[1:])  # Diagnose (z.B. Antwort auf "X")
             if self.scr_path and time.time() - self.scr_started > 10:
                 print("Screenshot abgebrochen (Zeitlimit)", file=sys.stderr)
                 self.scr_need = 0
                 self.end_screenshot()
+
+    def pair(self, wid):
+        """Per USB: Schluessel dieser App beim CYD anmelden (er merkt sich mehrere, z.B. fuer Linux und Windows
+        auf demselben PC) und die WLAN-Kennung uebernehmen, falls er schon eingerichtet ist - auch wenn das
+        WLAN von einem anderen Rechner aus eingerichtet wurde."""
+        self.paired = True
+        key = self.config.get("wlan_key") or secrets.token_hex(16)
+        changes = dict()
+        if key != self.config.get("wlan_key"):
+            changes["wlan_key"] = key
+        if wid and self.cyd_cfg.get("wifi", "0") != "0" and wid != self.config.get("wlan_id"):
+            changes["wlan_id"] = wid
+        if changes:
+            self.apply_config(changes)
+        self.send(("G %s\n" % key).encode("ascii"), force=True)
 
     # ---------- Screenshot (Anfrage per Datei von tools/screenshot.py) ----------
     def check_screenshot_request(self):

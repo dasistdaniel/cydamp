@@ -2480,6 +2480,14 @@ void handleHostLine(char *l) {
     else netScanStart();
     return;
   }
+  if (l[0] == 'G' && l[1] == ' ') {  // App anmelden (Schluessel fuers WLAN), nur ueber USB
+    if (!netViaTcp) {
+      netLoadKeys();
+      netAddKey(l + 2);
+      host.print("#paired\n");
+    }
+    return;
+  }
   if (l[0] == 'J' && (l[1] == 0 || l[1] == '\t')) {
     netConfigure(l[1] ? l + 2 : nullptr);  // WLAN einrichten (nur ueber USB)
     return;
