@@ -122,12 +122,18 @@ def current_ssid():
     return ""
 
 
-def find_port():
-    """/dev/cydamp (udev-Regel), sonst der erste CH340-Port (ohne Regel bzw. unter Windows der COM-Port)."""
-    if os.path.exists("/dev/cydamp"):
+def dev_id(port):
+    """Geraet hinter einem Port (/dev/cydamp ist nur ein Link auf /dev/ttyUSBn)."""
+    return port if os.name == "nt" else os.path.realpath(port)
+
+
+def find_port(skip=()):
+    """/dev/cydamp (udev-Regel), sonst der erste CH340-Port (ohne Regel bzw. unter Windows der COM-Port).
+    skip: Geraete (dev_id), die nicht wie CYDamp antworten - z.B. ein zweiter CYD mit anderer Firmware."""
+    if os.path.exists("/dev/cydamp") and dev_id("/dev/cydamp") not in skip:
         return "/dev/cydamp"
     for p in serial.tools.list_ports.comports():
-        if (p.vid, p.pid) == CH340:
+        if (p.vid, p.pid) == CH340 and dev_id(p.device) not in skip:
             return p.device
     return None
 
@@ -136,12 +142,14 @@ class BridgeHost:
     """Haelt die Bridge am Laufen: wartet auf den CYD, verbindet, baut nach Abziehen oder Fehlern neu auf."""
 
     POLL_S = 2
+    PROBE_S = 15  # so lange darf ein USB-Geraet fuer die erste #cfg-Antwort brauchen (fragt alle 5 s)
 
     def __init__(self):
         self.config = bridge.load_config()  # dasselbe Objekt nutzt jede Bridge-Verbindung
         self.bridge = None
         self.running = True
         self.released = False  # Port fuers Flashen freigegeben
+        self.foreign = set()  # USB-Geraete ohne CYDamp-Antwort (dev_id); vergessen beim Abziehen und nach "resume"
         self.status = "suche CYD ..."
         self.beacons = bridge.Beacons()  # CYDs im WLAN
         self.guess_at = 0.0
@@ -150,7 +158,9 @@ class BridgeHost:
 
     def loop(self):
         while self.running:
-            port = None if self.released else find_port()
+            if self.foreign:  # abgezogene Geraete vergessen
+                self.foreign &= {dev_id(p.device) for p in serial.tools.list_ports.comports()}
+            port = None if self.released else find_port(self.foreign)
             if not port and not self.released and self.config.get("wlan_id") and self.config.get("wlan_key"):
                 port = self.beacons.find(self.config["wlan_id"])  # nicht eingesteckt: im WLAN?
                 if not port and time.time() - self.guess_at > 10:
@@ -174,6 +184,8 @@ class BridgeHost:
                 b.stop()  # Freigabe kam waehrend des Verbindens
             self.status = "verbunden ueber " + ("WLAN (%s)" % port[5:].rsplit(":", 1)[0] if b.wlan else port)
             print("Bridge verbunden:", port)
+            if not b.wlan:
+                threading.Thread(target=self.probe, args=(b, dev_id(port)), daemon=True).start()
             try:
                 b.run(ctl=False)
             except Exception:
@@ -182,6 +194,19 @@ class BridgeHost:
             self.status = "Port freigegeben (Flashen)" if self.released else "getrennt, suche CYD ..."
             print("Bridge getrennt")
             time.sleep(1)
+
+    def probe(self, b, dev):
+        """Antwortet das USB-Geraet nicht wie ein CYDamp (#cfg auf "Q"), etwa ein zweiter CYD mit anderer
+        Firmware: merken und trennen. Die Suche geht dann mit anderen Ports bzw. dem WLAN weiter."""
+        end = time.time() + self.PROBE_S
+        while time.time() < end and b.alive:
+            if b.cyd_cfg_at:
+                return
+            time.sleep(0.5)
+        if b.alive and not b.cyd_cfg_at:
+            self.foreign.add(dev)
+            print("Kein CYDamp an %s (keine Antwort auf Q) - wird uebersprungen" % dev, file=sys.stderr)
+            b.stop()
 
     def stop_bridge(self, wait=5.0):
         b = self.bridge
@@ -204,6 +229,7 @@ class BridgeHost:
             return dict(ok=self.bridge is None)
         if op == "resume":
             self.released = False
+            self.foreign.clear()  # nach dem Flashen kann dort jetzt CYDamp laufen
             return dict(ok=True)
         if op == "simshot":  # Test/Fehlersuche: simuliertes Bild als PNG (zum Vergleich mit einem echten Screenshot)
             if not b:
