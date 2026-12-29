@@ -22,6 +22,9 @@
 #define SD_MOSI 23
 #define SD_CS 5
 
+// Name und Version fuer die Abfrage "?" (Antwort "#id\tCYDamp\t<Version>"); bei Protokollaenderungen hochzaehlen
+#define APP_VERSION "1.0"
+
 #define T_CLK 25
 #define T_MOSI 32
 #define T_MISO 39
@@ -2499,6 +2502,10 @@ void handleTrackLine(char *l) {
 }
 
 void handleHostLine(char *l) {
+  if (l[0] == '?' && l[1] == 0) {  // wer bin ich: Apps erkennen daran einen CYD mit anderer Firmware am selben PC
+    host.printf("#id\tCYDamp\t%s\n", APP_VERSION);
+    return;
+  }
   if (!strcmp(l, "S")) {
     screenshot();  // dauert ~3,5 s - in der Zeit kommt nichts von der Bridge
     lastHostMsg = millis();

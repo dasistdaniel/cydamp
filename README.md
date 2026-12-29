@@ -61,8 +61,8 @@ Ohne Skins gibt es den eingebauten Look. Getestet mit „Winamp3 Classified" und
 uv run --script tools/cydamp_tray.py
 ```
 
-- verbindet sich automatisch, sobald der CYD eingesteckt wird (`/dev/cydamp`, der CH340-Port bzw. unter
-  Windows dessen COM-Port), oder per WLAN (siehe unten)
+- verbindet sich automatisch, sobald der CYD eingesteckt wird (CH340-Port bzw. unter Windows
+  dessen COM-Port; ein zweiter CYD mit anderer Firmware wird an seiner Antwort auf `?` erkannt und übersprungen), oder per WLAN (siehe unten)
 - Einstellungen für Anzeige, Audio-Ausgabe, Player, Wetter-Ort und Liedtexte
 - **Live-Bildschirm:** zeichnet nach, was der CYD gerade zeigt (ohne Vollbild-Effekte); Klicks wirken
   wie Fingertipps am Gerät. Öffnen per Doppelklick aufs Tray-Icon oder mit `--sim`.
@@ -113,7 +113,6 @@ Weitere Werkzeuge in `tools/`:
 
 - `spotify_bridge.py`: die Bridge allein, ohne Tray
 - `screenshot.py`: Bildschirmfoto vom CYD über USB (geht über die laufende App, falls sie den Port hält)
-- `99-cydamp.rules`: udev-Regel für den festen Namen `/dev/cydamp` (Linux)
 - `pio_bridge.py`: gibt den Port vor dem Flashen frei
 
 ## Lizenz

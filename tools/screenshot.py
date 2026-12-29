@@ -4,7 +4,7 @@
 Laeuft die CYDamp-Bridge, holt sie das Bild ueber ihre bestehende Verbindung (Remote-Modus bleibt sichtbar).
 Sonst wird der Port direkt geoeffnet (der CYD startet dabei neu).
 
-Aufruf: screenshot.py [port] [ausgabe.png]   (port z.B. /dev/cydamp oder COM5; laeuft die App, egal)
+Aufruf: screenshot.py [port] [ausgabe.png]   (port z.B. /dev/ttyUSB0 oder COM5, sonst der erste CH340; laeuft die App, egal)
 """
 import os
 import struct
@@ -42,6 +42,19 @@ def to_png(data, path):
     png += chunk(b"IDAT", zlib.compress(bytes(rows), 9)) + chunk(b"IEND", b"")
     with open(path, "wb") as f:
         f.write(png)
+
+
+def first_ch340():
+    """Erster CH340-Port (USB-Seriell-Chip des CYD); ohne pyserial die uebliche Vorgabe."""
+    try:
+        from serial.tools import list_ports
+
+        for p in list_ports.comports():
+            if (p.vid, p.pid) == (0x1A86, 0x7523):
+                return p.device
+    except ImportError:
+        pass
+    return "COM3" if cydplat.IS_WIN else "/dev/ttyUSB0"
 
 
 def bridge_active():
@@ -128,7 +141,7 @@ def main():
         i = args.index("--skin")
         skin = args[i + 1]
         del args[i:i + 2]
-    port = args[0] if len(args) > 0 else ("COM3" if cydplat.IS_WIN else "/dev/cydamp")
+    port = args[0] if len(args) > 0 else first_ch340()
     outp = os.path.abspath(args[1] if len(args) > 1 else "screenshot.png")
     if skin is not None:
         send_command(port, "K " + skin)

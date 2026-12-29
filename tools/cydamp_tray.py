@@ -17,7 +17,7 @@
 
 Start:  uv run --script tools/cydamp_tray.py [--show | --sim]   (--sim: Live-Bildschirm)
         Windows ohne Konsolenfenster: uvw run --script tools/cydamp_tray.py  (oder tools/cydamp_windows.cmd)
-Sucht den CYD (/dev/cydamp bzw. den CH340-Port, unter Windows dessen COM-Port), verbindet die Bridge, sobald er eingesteckt wird, und
+Sucht den CYD (CH340-Port, unter Windows dessen COM-Port; meldet sich dort keine CYDamp-Firmware, per WLAN), verbindet die Bridge, sobald er eingesteckt wird, und
 stellt den Steuer-Socket bereit (fuer tools/screenshot.py und das Freigeben des Ports beim Flashen).
 """
 import json
@@ -123,15 +123,15 @@ def current_ssid():
 
 
 def dev_id(port):
-    """Geraet hinter einem Port (/dev/cydamp ist nur ein Link auf /dev/ttyUSBn)."""
+    """Geraet hinter einem Port (ein Link wie /dev/serial/by-id/... zeigt auf /dev/ttyUSBn)."""
     return port if os.name == "nt" else os.path.realpath(port)
 
 
 def find_port(skip=()):
-    """/dev/cydamp (udev-Regel), sonst der erste CH340-Port (ohne Regel bzw. unter Windows der COM-Port).
-    skip: Geraete (dev_id), die nicht wie CYDamp antworten - z.B. ein zweiter CYD mit anderer Firmware."""
-    if os.path.exists("/dev/cydamp") and dev_id("/dev/cydamp") not in skip:
-        return "/dev/cydamp"
+    """Erster CH340-Port (unter Windows der COM-Port), der nicht in skip steht.
+    skip: Geraete (dev_id), die sich nicht als CYDamp melden - z.B. ein zweiter CYD mit anderer Firmware. Eine
+    udev-Regel mit festem Namen gibt es nicht mehr: alle CYDs haben denselben CH340 ohne Seriennummer, unterschieden
+    werden sie an der Antwort auf "?" (BridgeHost.probe)."""
     for p in serial.tools.list_ports.comports():
         if (p.vid, p.pid) == CH340 and dev_id(p.device) not in skip:
             return p.device
@@ -196,16 +196,16 @@ class BridgeHost:
             time.sleep(1)
 
     def probe(self, b, dev):
-        """Antwortet das USB-Geraet nicht wie ein CYDamp (#cfg auf "Q"), etwa ein zweiter CYD mit anderer
-        Firmware: merken und trennen. Die Suche geht dann mit anderen Ports bzw. dem WLAN weiter."""
+        """Meldet sich das USB-Geraet nicht als CYDamp (Antwort auf "?": "#id\tCYDamp\t<Version>"), etwa ein
+        zweiter CYD mit anderer Firmware (CYDmirror, ...): merken und trennen. Die Suche geht dann mit anderen
+        Ports bzw. dem WLAN weiter. Bis dahin uebernimmt die Bridge nichts von ihm (Bridge.cyd_is_cydamp)."""
         end = time.time() + self.PROBE_S
-        while time.time() < end and b.alive:
-            if b.cyd_cfg_at:
-                return
-            time.sleep(0.5)
-        if b.alive and not b.cyd_cfg_at:
+        while time.time() < end and b.alive and not b.cyd_app:
+            time.sleep(0.3)
+        if b.alive and b.cyd_app != "CYDamp":
             self.foreign.add(dev)
-            print("Kein CYDamp an %s (keine Antwort auf Q) - wird uebersprungen" % dev, file=sys.stderr)
+            print("Kein CYDamp an %s (%s) - wird uebersprungen"
+                  % (dev, "meldet sich als " + b.cyd_app if b.cyd_app else "keine Antwort auf ?"), file=sys.stderr)
             b.stop()
 
     def stop_bridge(self, wait=5.0):

@@ -61,7 +61,9 @@ weiter, wenn ein Teil scheitert. Unter `uvw` (Autostart) hängt stdout am NUL-Ge
 
 ## Serielles Protokoll (460800 Baud, eine Zeile je Nachricht)
 
-PC → CYD: `H` Lebenszeichen · `T\tStatus\tArtist\tTitel\tPos\tLänge\tVol\tShuffle\tLoop\tBal` · `I\tSchlüssel\tWert…`
+PC → CYD: `?` wer bin ich, Antwort `#id\tCYDamp\t<Version>` (`APP_VERSION`; die App nimmt ein USB-Gerät
+nur, wenn es sich so meldet – ein zweiter CYD mit z. B. CYDmirror antwortet `#id\tCYDmirror\t…` und wird übersprungen, es
+gibt keine udev-Regel/`/dev/cydamp` mehr) · `H` Lebenszeichen · `T\tStatus\tArtist\tTitel\tPos\tLänge\tVol\tShuffle\tLoop\tBal` · `I\tSchlüssel\tWert…`
 (Infos) · `P\tAktiv\tName\tP|A|S\tTitel…` (Playerliste) · `L` bzw. `L\tvorige\taktuelle\tnächste` (Liedtext) ·
 `E\tTemp\tCode\tText\tMin\tMax\tOrt` (Wetter) · `V <25 Balken> <50 Welle>` (Zeichen '0'+Wert) · `F …` (Vollbild-Daten)
 · `C w h n` + n Bytes RGB565 big endian (Cover 112×112) · `D n` + n Bytes JPEG (Steam-Spielbild 320×240,

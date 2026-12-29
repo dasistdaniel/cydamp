@@ -476,6 +476,9 @@ class Bridge:
         self.port = port
         self.player = config["player"]  # Startwunsch, z.B. "spotify,%any"
         self.cyd_cfg, self.cyd_cfg_at, self.cfg_ask_at = dict(), 0.0, 0.0  # Einstellungen des CYD (Antwort auf "Q")
+        # Firmware am anderen Ende (Antwort auf "?": "#id\t<Name>\t<Version>"). Per USB kann auch ein CYD mit
+        # anderer Firmware haengen (z.B. CYDmirror) - dann nichts von ihm uebernehmen (siehe cyd_is_cydamp).
+        self.cyd_app, self.cyd_ver, self.id_ask_at = "", "", 0.0
         self.cfg_poll = CFG_POLL_S  # die Simulation der App fragt oefter (Standby, Ansichten wechseln am CYD)
         self.mirror = dict()  # zuletzt an den CYD Geschicktes (siehe mirror_line)
         self.weather_wake = threading.Event()
@@ -602,6 +605,13 @@ class Bridge:
                     self.command(line[1:])
                 elif line.startswith("#wifi"):
                     self.wifi_scan = (line, time.time())
+                elif line.startswith("#id\t"):
+                    f = line.split("\t")
+                    if f[1] != self.cyd_app:
+                        print("CYD meldet sich als", " ".join(f[1:3]))
+                    self.cyd_app, self.cyd_ver = f[1], (f[2] if len(f) > 2 else "")
+                elif line.startswith("#cfg\t") and not self.cyd_is_cydamp():
+                    pass  # andere Firmware: deren Einstellungen (IP, Kennung) nicht uebernehmen
                 elif line.startswith("#cfg\t"):
                     self.cyd_cfg = dict(kv.split("=", 1) for kv in line.split("\t")[1:] if "=" in kv)
                     self.cyd_cfg_at = time.time()
@@ -619,6 +629,11 @@ class Bridge:
                 print("Screenshot abgebrochen (Zeitlimit)", file=sys.stderr)
                 self.scr_need = 0
                 self.end_screenshot()
+
+    def cyd_is_cydamp(self):
+        """Laeuft am anderen Ende CYDamp? Per WLAN ja (der Beacon "CYDAMP ..." hat ihn ausgewiesen), per USB erst,
+        wenn er sich mit "#id\tCYDamp" gemeldet hat."""
+        return self.wlan or self.cyd_app == "CYDamp"
 
     def pair(self, wid):
         """Per USB: Schluessel dieser App beim CYD anmelden (er merkt sich mehrere, z.B. fuer Linux und Windows
@@ -1004,6 +1019,9 @@ class Bridge:
             if show != last_print:
                 print("Player:", " | ".join(show))
                 last_print = show
+            if not self.cyd_app and now - self.id_ask_at > 3:  # fragen, bis eine Antwort kommt
+                self.send(b"?\n")
+                self.id_ask_at = now
             if now - self.cfg_ask_at > self.cfg_poll:
                 self.send(b"Q\n")
                 self.cfg_ask_at = now
@@ -1298,6 +1316,8 @@ class Bridge:
         if op == "wlan":  # WLAN des CYD einrichten (set=True: ssid, password) oder vergessen
             if self.wlan:
                 return dict(error="WLAN laesst sich nur per USB einrichten")
+            if not self.cyd_is_cydamp():
+                return dict(error="am USB haengt kein CYDamp (%s)" % (self.cyd_app or "unbekannte Firmware"))
             if not req.get("set"):
                 self.send(b"J\n", force=True)
                 self.apply_config(dict(wlan_id="", wlan_key=""))
