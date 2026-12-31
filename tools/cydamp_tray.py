@@ -148,7 +148,7 @@ class BridgeHost:
         self.config = bridge.load_config()  # dasselbe Objekt nutzt jede Bridge-Verbindung
         self.bridge = None
         self.running = True
-        self.released = False  # Port fuers Flashen freigegeben
+        self.released = False  # USB-Ports fuers Flashen freigegeben (WLAN bleibt erlaubt)
         self.foreign = set()  # USB-Geraete ohne CYDamp-Antwort (dev_id); vergessen beim Abziehen und nach "resume"
         self.status = "suche CYD ..."
         self.beacons = bridge.Beacons()  # CYDs im WLAN
@@ -161,14 +161,15 @@ class BridgeHost:
             if self.foreign:  # abgezogene Geraete vergessen
                 self.foreign &= {dev_id(p.device) for p in serial.tools.list_ports.comports()}
             port = None if self.released else find_port(self.foreign)
-            if not port and not self.released and self.config.get("wlan_id") and self.config.get("wlan_key"):
+            if not port and self.config.get("wlan_id") and self.config.get("wlan_key"):
                 port = self.beacons.find(self.config["wlan_id"])  # nicht eingesteckt: im WLAN?
                 if not port and time.time() - self.guess_at > 10:
                     self.guess_at = time.time()
                     port = self.beacons.guess(self.config["wlan_id"], self.config.get("wlan_ip", ""))
             if not port:
-                self.status = "Port freigegeben (Flashen)" if self.released else (
-                    "CYD nicht eingesteckt und nicht im WLAN" if self.config.get("wlan_id") else "CYD nicht eingesteckt")
+                wl = self.config.get("wlan_id")
+                self.status = ("USB freigegeben (Flashen)" + (", CYD nicht im WLAN" if wl else "")) if self.released else (
+                    "CYD nicht eingesteckt und nicht im WLAN" if wl else "CYD nicht eingesteckt")
                 time.sleep(self.POLL_S)
                 continue
             self.status = "verbinde mit %s ..." % port
@@ -180,7 +181,7 @@ class BridgeHost:
                 time.sleep(3)
                 continue
             self.bridge = b
-            if self.released or not self.running:
+            if (self.released and not b.wlan) or not self.running:
                 b.stop()  # Freigabe kam waehrend des Verbindens
             self.status = "verbunden ueber " + ("WLAN (%s)" % port[5:].rsplit(":", 1)[0] if b.wlan else port)
             print("Bridge verbunden:", port)
@@ -191,7 +192,7 @@ class BridgeHost:
             except Exception:
                 traceback.print_exc()  # nur diese Verbindung ist hin, die App laeuft weiter
             self.bridge = None
-            self.status = "Port freigegeben (Flashen)" if self.released else "getrennt, suche CYD ..."
+            self.status = "USB freigegeben (Flashen)" if self.released else "getrennt, suche CYD ..."
             print("Bridge getrennt")
             time.sleep(1)
 
@@ -223,10 +224,11 @@ class BridgeHost:
     def handle(self, req):
         op = req.get("op")
         b = self.bridge
-        if op == "release":
+        if op == "release":  # nur USB: eine WLAN-Verbindung haelt keinen Port und darf bleiben
             self.released = True
-            self.stop_bridge()
-            return dict(ok=self.bridge is None)
+            if b and not b.wlan:
+                self.stop_bridge()
+            return dict(ok=self.bridge is None or self.bridge.wlan)
         if op == "resume":
             self.released = False
             self.foreign.clear()  # nach dem Flashen kann dort jetzt CYDamp laufen
