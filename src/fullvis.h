@@ -36,9 +36,9 @@ static uint32_t fsTextUntil = 0, fsShownTitleVer = 0;
 static bool fsDown = false, fsHoldDone = false;
 static uint32_t fsDownAt = 0;
 
-enum { FX_TUNNEL, FX_SPIRAL, FX_FIRE, FX_STARGATE, FX_CLASSIC, FX_PLASMA, FX_STARS, FX_COVER, FX_COUNT };
+enum { FX_TUNNEL, FX_SPIRAL, FX_FIRE, FX_STARGATE, FX_CLASSIC, FX_PLASMA, FX_STARS, FX_COVER, FX_ALBUM, FX_COUNT };
 static const char *const FX_NAMES[FX_COUNT] = {"Tunnel", "Spirale", "Feuer", "Sternentor", "Spektrum",
-                                               "Plasma", "Sternenfeld", "Cover"};
+                                               "Plasma", "Sternenfeld", "Cover", "Albumcover"};
 // Plasma
 static uint8_t fsSin[256];
 static float fsPh[4];
@@ -185,7 +185,8 @@ static void fsStarReset(int i, bool far) {
 
 static void fsSelectPreset(int p) {
   fsPreset = (p + FX_COUNT) % FX_COUNT;
-  if (fsPreset == FX_COVER && !fsHaveCover()) fsPreset = (fsPreset + 1) % FX_COUNT;  // ohne Cover ueberspringen
+  while ((fsPreset == FX_COVER || fsPreset == FX_ALBUM) && !fsHaveCover())
+    fsPreset = (fsPreset + 1) % FX_COUNT;  // ohne Cover ueberspringen
   fsPresetAt = millis();
   memset(fsPrev, 0, FS_W * FS_H);
   switch (fsPreset) {
@@ -444,6 +445,104 @@ static void fsCoverFrame() {
   tft.endWrite();
 }
 
+// Albumcover: das Cover scharf und gross in der Mitte (pulsiert mit dem Bass), dahinter dasselbe Cover
+// gestreckt und abgedunkelt; links und rechts Spektrum-Balken, durch die das Hintergrundbild in voller
+// Helligkeit scheint. Unten der Titel. Wird direkt in voller Aufloesung gezeichnet (keine Puffer).
+static inline uint16_t fsDim(uint16_t c) { return ((c >> 2) & 0x39E7) + ((c >> 3) & 0x18E3); }  // ~3/8 hell
+
+static void fsAlbumText(uint16_t *line, int y, const char *s, int ty) {
+  // GLCD-Schrift doppelt gross (12x16 je Zeichen), weiss mit dunklem Rand
+  int row = (y - ty) >> 1;
+  if (row < -1 || row > 8) return;
+  int n = strlen(s), x0 = (320 - n * 12) / 2;
+  for (int i = 0; i < n; i++) {
+    const uint8_t *g = &font[(uint8_t)s[i] * 5];
+    for (int col = -1; col <= 5; col++) {
+      // Rand: Pixel neben einem gesetzten Pixel (8er-Nachbarschaft)
+      bool on = false, edge = false;
+      for (int dc = -1; dc <= 1; dc++) {
+        int c = col + dc;
+        if (c < 0 || c > 4) continue;
+        uint8_t bits = pgm_read_byte(&g[c]);
+        for (int dr = -1; dr <= 1; dr++) {
+          int r = row + dr;
+          if (r < 0 || r > 7 || !(bits & (1 << r))) continue;
+          if (!dc && !dr) on = true;
+          else edge = true;
+        }
+      }
+      if (!on && !edge) continue;
+      uint16_t c = on ? 0xFFFF : 0x0000;
+      int x = x0 + i * 12 + col * 2;
+      for (int k = 0; k < 2; k++)
+        if ((unsigned)(x + k) < 320) line[x + k] = c;
+    }
+  }
+}
+
+static void fsAlbumFrame() {
+  static uint16_t line[320];
+  static int16_t barTop[320];  // je Bildspalte: oberste Zeile des Balkens (240 = keiner), Spitze
+  static int16_t peakY[320];
+  // 16 Balken je Seite, Bass zur Mitte hin; zwei Baender je Balken
+  float pk[16];
+  int bh[16];
+  for (int b = 0; b < 16; b++) {
+    int v = max(fsBars[2 * b], fsBars[2 * b + 1]);
+    float h = v * 200.0f / FS_MAX;
+    bh[b] = (int)h;
+    if (h >= fsPeaks[b]) fsPeaks[b] = h;
+    else fsPeaks[b] = max(0.0f, fsPeaks[b] - 2.5f);
+    pk[b] = fsPeaks[b];
+  }
+  for (int x = 0; x < 320; x++) barTop[x] = peakY[x] = 240;
+  for (int b = 0; b < 16; b++)
+    for (int k = 0; k < 3; k++) {
+      int xl = 66 - 4 * b - k, xr = 253 + 4 * b + k;
+      barTop[xl] = barTop[xr] = 240 - bh[b];
+      peakY[xl] = peakY[xr] = pk[b] > 1 ? 238 - (int)pk[b] : 240;
+    }
+  // Cover: 176 px, mit dem Bass bis 192; leicht schwankend
+  int S = 176 + fsBeat * 2;
+  int cx = 160 + (int)lroundf(sinf(fsFrameNo * 0.02f) * 3), cy = 100;
+  int x0 = cx - S / 2, y0 = cy - S / 2;
+  uint32_t step = (uint32_t)COVER_W * 65536 / S;
+  bool flash = fsBeat >= 7;  // Rahmen blitzt beim Schlag
+  bool text = millis() < fsTextUntil;
+  bool two = fsText[1][0] != 0;
+  int ty0 = two ? 200 : 210, ty1 = 220;
+  tft.startWrite();
+  tft.setAddrWindow(0, 0, 320, 240);
+  for (int y = 0; y < 240; y++) {
+    const uint16_t *bg = coverBuf + (y * COVER_H / 240) * COVER_W;
+    for (int x = 0; x < 320; x++) {
+      uint16_t c = fsSwap(bg[x * COVER_W / 320]);
+      line[x] = (y >= barTop[x]) ? c : (y == peakY[x] || y == peakY[x] + 1) ? 0xFFFF : fsDim(c);
+    }
+    if (y >= y0 - 2 && y < y0 + S + 2) {
+      int a = max(0, x0 - 2), e = min(320, x0 + S + 2);
+      if (y < y0 || y >= y0 + S) {
+        for (int x = a; x < e; x++) line[x] = flash ? 0xFFFF : 0x0000;
+      } else {
+        const uint16_t *src = coverBuf + ((uint32_t)(y - y0) * step >> 16) * COVER_W;
+        for (int x = a; x < e; x++) {
+          int u = x - x0;
+          line[x] = (u < 0 || u >= S) ? (flash ? 0xFFFF : 0x0000) : fsSwap(src[(uint32_t)u * step >> 16]);
+        }
+      }
+    } else if (y >= y0 + S + 2 && y < y0 + S + 8) {  // Schatten unter dem Cover
+      for (int x = max(0, x0 + 4); x < min(320, x0 + S + 4); x++) line[x] = fsDim(fsDim(line[x]));
+    }
+    if (text) {
+      fsAlbumText(line, y, fsText[0], ty0);
+      if (two) fsAlbumText(line, y, fsText[1], ty1);
+    }
+    for (int x = 0; x < 320; x++) line[x] = fsSwap(line[x]);
+    tft.pushPixels(line, 320);
+  }
+  tft.endWrite();
+}
+
 static void fsPush() {
   static uint16_t line[320];
   tft.startWrite();
@@ -542,11 +641,14 @@ void fsFrame() {
   }
   fsGetAudio();
   fsHue += 0.6f + (fsBeat == 8 ? 25 : 0);
-  if (fsPreset == FX_COVER) {
+  if (fsPreset == FX_COVER || fsPreset == FX_ALBUM) {
     if (!fsHaveCover()) fsSelectPreset(fsPreset + 1);  // Cover weg (z.B. Player ohne Bild)
     else {
-      fsCoverFrame();
+      if (fsPreset == FX_COVER) fsCoverFrame();
+      else fsAlbumFrame();
       fsFrameNo++;
+      fsUsFrame += micros() - t0;
+      fsUsN++;
       return;
     }
   }
